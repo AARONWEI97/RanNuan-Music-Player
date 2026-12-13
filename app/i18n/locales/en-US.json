@@ -14,6 +14,7 @@
     "reset": "Reset to Default"
   },
   "tab": {
+    "discover": "Discover",
     "home": "Home",
     "search": "Search",
     "user": "Me",

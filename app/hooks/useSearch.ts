@@ -1,8 +1,7 @@
 import { useState, useCallback, useRef } from 'react';
 
 import { useSearchStore } from '../store/searchStore';
-import { getSearch } from '../api/search';
-import { getSearchSuggestions } from '../api/search';
+import { getSearch, getSearchSuggestions } from '../api/search';
 import { getHotSearch } from '../api/home';
 import type { SongResult } from '../types';
 
@@ -13,8 +12,9 @@ function mapSongToResult(s: any): SongResult {
     id: s.id,
     name: s.name,
     picUrl: s.al?.picUrl || '',
-    ar: s.ar || [],
-    al: s.al || { name: '', id: 0, picUrl: '' },
+    mv: s.mv || s.mvid,
+    ar: s.ar || s.artists || [],
+    al: s.al || s.album || { name: '', id: 0, picUrl: '' },
     dt: s.dt || 0,
     duration: s.dt || 0,
     count: 0,
@@ -30,14 +30,30 @@ export function useSearch() {
   const [hasMoreSong, setHasMoreSong] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
   const songOffsetRef = useRef(0);
+  const sequence = useRef(0);
+  const suggestionSequence = useRef(0);
+  const paging = useRef(false);
+  const resetSearch = useCallback(() => {
+    sequence.current++;
+    suggestionSequence.current++;
+    paging.current = false;
+    setSearchResults([]);
+    setSuggestions([]);
+    setHasMoreSong(false);
+    setLoading(false);
+    setLoadingMore(false);
+  }, []);
 
   const search = useCallback(async (keyword: string, type: number = 1) => {
     if (!keyword.trim()) return;
-    searchStore.setSearchValue(keyword);
-    searchStore.setSearchType(type);
+    const id = ++sequence.current;
+    paging.current = false;
+    setLoadingMore(false);
+    setHasMoreSong(false);
     setLoading(true);
     try {
       const res = await getSearch({ keywords: keyword, type, limit: SONG_PAGE_SIZE, offset: 0 });
+      if (id !== sequence.current) return;
       const result = res?.data?.result;
 
       // song data lives under result.songs (array) or result.song.songs
@@ -54,15 +70,18 @@ export function useSearch() {
         setHasMoreSong(false);
       }
     } catch {
+      if (id !== sequence.current) return;
       setSearchResults([]);
       setHasMoreSong(false);
     } finally {
-      setLoading(false);
+      if (id === sequence.current) setLoading(false);
     }
-  }, [searchStore]);
+  }, []);
 
   const loadMoreSongs = useCallback(async (keyword: string) => {
-    if (loadingMore || !hasMoreSong || !keyword.trim()) return;
+    if (paging.current || loading || !hasMoreSong || !keyword.trim()) return;
+    const id = sequence.current;
+    paging.current = true;
     setLoadingMore(true);
     try {
       const nextOffset = songOffsetRef.current + SONG_PAGE_SIZE;
@@ -72,6 +91,7 @@ export function useSearch() {
         limit: SONG_PAGE_SIZE,
         offset: nextOffset,
       });
+      if (id !== sequence.current) return;
       const result = res?.data?.result;
       const songResult = result?.song || result;
       const songs = songResult?.songs || result?.songs;
@@ -85,9 +105,12 @@ export function useSearch() {
         setHasMoreSong(false);
       }
     } catch {} finally {
-      setLoadingMore(false);
+      if (id === sequence.current) {
+        paging.current = false;
+        setLoadingMore(false);
+      }
     }
-  }, [loadingMore, hasMoreSong]);
+  }, [loading, hasMoreSong]);
 
   const fetchHotSearch = useCallback(async () => {
     try {
@@ -105,20 +128,21 @@ export function useSearch() {
   }, []);
 
   const fetchSearchSuggestions = useCallback(async (keyword: string) => {
+    const id = ++suggestionSequence.current;
     if (!keyword.trim()) {
       setSuggestions([]);
       return;
     }
     try {
       const result = await getSearchSuggestions(keyword);
-      setSuggestions(result);
+      if (id === suggestionSequence.current) setSuggestions(result);
     } catch {
-      setSuggestions([]);
+      if (id === suggestionSequence.current) setSuggestions([]);
     }
   }, []);
 
   return {
-    search,
+    search, resetSearch,
     getHotSearch: fetchHotSearch,
     getSearchSuggestions: fetchSearchSuggestions,
     loadMoreSongs,

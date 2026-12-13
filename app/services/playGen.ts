@@ -4,7 +4,7 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 export const PLAY_GEN_KEY = 'tp-play-gen';
 
 export async function bumpPlayGen(): Promise<string> {
-  const gen = String(Date.now());
+  const gen = Date.now() + "-" + Math.random().toString(36).slice(2);
   await AsyncStorage.setItem(PLAY_GEN_KEY, gen);
   return gen;
 }

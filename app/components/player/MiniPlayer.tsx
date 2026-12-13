@@ -1,5 +1,6 @@
-import React, { useMemo } from 'react';
-import { View, Text, TouchableOpacity, StyleSheet, ActivityIndicator } from 'react-native';
+import React, { useMemo, useRef } from 'react';
+import { useReducedMotion } from 'react-native-reanimated';
+import { Animated, PanResponder, View, Text, TouchableOpacity, StyleSheet, ActivityIndicator } from 'react-native';
 import { MaterialCommunityIcons } from '@expo/vector-icons';
 import { useAppTheme } from '../../theme/ThemeContext';
 import { Spacing, BorderRadius } from '../../theme/spacing';
@@ -7,6 +8,8 @@ import { Typography } from '../../theme/typography';
 import { usePlayerStore } from '../../store/playerStore';
 import { usePlaylistStore } from '../../store/playlistStore';
 import { usePlayer } from '../../hooks/usePlayer';
+import { LinearGradient } from 'expo-linear-gradient';
+import { useAlbumColors } from '../../hooks/useAlbumColors';
 import NetworkImage from '../common/NetworkImage';
 
 interface MiniPlayerProps {
@@ -22,37 +25,66 @@ export default function MiniPlayer({ onPress }: MiniPlayerProps) {
   const currentProgress = usePlayerStore((s) => s.currentProgress);
   const duration = usePlayerStore((s) => s.duration);
   const setShowPlaylistDrawer = usePlaylistStore((s) => s.setShowPlaylistDrawer);
-  const { togglePlayback, next } = usePlayer();
+  const { togglePlayback, next, prev } = usePlayer();
+  const coverUrl = playMusic?.picUrl || playMusic?.al?.picUrl;
+  const { vibrant } = useAlbumColors(coverUrl);
+  const reduceMotion = useReducedMotion();
+  const drag = useRef(new Animated.ValueXY()).current;
+  const reset = useMemo(() => () => {
+    Animated.spring(drag, { toValue: { x: 0, y: 0 }, damping: 20, stiffness: 280, useNativeDriver: true }).start();
+  }, [drag]);
+  const gestures = useMemo(() => PanResponder.create({
+    onMoveShouldSetPanResponderCapture: (_, { dx, dy }) => Math.abs(dx) > 14 || dy < -14,
+    onPanResponderMove: (_, { dx, dy }) => {
+      if (!reduceMotion) drag.setValue({ x: Math.max(-28, Math.min(28, dx / 4)), y: Math.min(0, Math.max(-32, dy / 3)) });
+    },
+    onPanResponderTerminate: reset,
+    onPanResponderRelease: (_, { dx, dy }) => {
+      reset();
+      if (-dy > 36 && -dy > Math.abs(dx)) onPress?.();
+      else if (Math.abs(dx) > 48 && Math.abs(dx) > Math.abs(dy)) {
+        if (dx < 0) next();
+        else prev();
+      }
+    },
+  }), [next, prev, onPress, drag, reset, reduceMotion]);
 
   if (!playMusic) return null;
 
   const artistName = playMusic.ar?.map((a) => a.name).join(' / ') || '未知歌手';
-  const coverUrl = playMusic.picUrl || playMusic.al?.picUrl;
   const progressPercent = duration > 0 ? currentProgress / duration : 0;
 
   return (
-    <TouchableOpacity onPress={onPress} activeOpacity={0.8} style={styles.container}>
+    <Animated.View {...gestures.panHandlers} style={[styles.container, { transform: drag.getTranslateTransform() }]}>
+      <LinearGradient pointerEvents="none" style={StyleSheet.absoluteFill}
+        colors={[vibrant + '32', vibrant + '09']} start={{ x: 0, y: 0 }} end={{ x: 1, y: 1 }} />
       {/* Progress bar — ultra-thin, spans full width */}
       <View style={styles.progressTrack}>
         <View style={[styles.progressFill, { width: `${Math.min(progressPercent * 100, 100)}%` }]} />
       </View>
 
       <View style={styles.content}>
-        {/* Cover art */}
-        <NetworkImage uri={coverUrl} style={styles.cover} />
+        <TouchableOpacity style={styles.details} onPress={onPress} onLongPress={() => setShowPlaylistDrawer(true)}
+          accessibilityRole="button" accessibilityLabel={'打开播放器，' + playMusic.name} activeOpacity={0.75}>
+          <NetworkImage uri={coverUrl} style={styles.cover} placeholder={
+            <View style={[styles.cover, { justifyContent: 'center', alignItems: 'center' }]}>
+              <MaterialCommunityIcons name="paw" size={23} color={colors.primary} />
+            </View>
+          } />
 
-        {/* Song info */}
-        <View style={styles.info}>
-          <Text style={styles.name} numberOfLines={1} ellipsizeMode="tail">
-            {playMusic.name}
-          </Text>
-          <Text style={styles.artist} numberOfLines={1} ellipsizeMode="tail">
-            {artistName}
-          </Text>
-        </View>
+          {/* Song info */}
+          <View style={styles.info}>
+            <Text style={styles.name} numberOfLines={1} ellipsizeMode="tail">
+              {playMusic.name}
+            </Text>
+            <Text style={styles.artist} numberOfLines={1} ellipsizeMode="tail">
+              {artistName}
+            </Text>
+          </View>
+        </TouchableOpacity>
 
         {/* Play / Pause */}
-        <TouchableOpacity onPress={togglePlayback} style={styles.controlBtn} hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}>
+        <TouchableOpacity accessibilityLabel={isPlay ? "暂停" : "播放"} onPress={togglePlayback} style={styles.controlBtn}>
           <View style={[styles.playBtnCircle, isPlay && styles.playBtnActive]}>
             {isLoading ? (
               <ActivityIndicator size="small" color={isPlay ? '#fff' : colors.primary} />
@@ -68,16 +100,16 @@ export default function MiniPlayer({ onPress }: MiniPlayerProps) {
         </TouchableOpacity>
 
         {/* Next */}
-        <TouchableOpacity onPress={next} style={styles.controlBtn} hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}>
+        <TouchableOpacity accessibilityLabel="下一首" onPress={next} style={styles.controlBtn}>
           <MaterialCommunityIcons name="skip-next" size={22} color={colors.textSecondary} />
         </TouchableOpacity>
 
         {/* Playlist */}
-        <TouchableOpacity onPress={() => setShowPlaylistDrawer(true)} style={styles.controlBtn} hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}>
+        <TouchableOpacity accessibilityLabel="播放队列" onPress={() => setShowPlaylistDrawer(true)} style={styles.controlBtn}>
           <MaterialCommunityIcons name="playlist-music" size={20} color={colors.textSecondary} />
         </TouchableOpacity>
       </View>
-    </TouchableOpacity>
+    </Animated.View>
   );
 }
 
@@ -103,6 +135,7 @@ function createStyles(colors: ReturnType<typeof useAppTheme>['colors']) {
       backgroundColor: colors.primary,
       borderRadius: 1,
     },
+    details: { flexDirection: 'row', alignItems: 'center', flex: 1 },
     content: {
       flexDirection: 'row',
       alignItems: 'center',
@@ -147,7 +180,7 @@ function createStyles(colors: ReturnType<typeof useAppTheme>['colors']) {
       borderColor: colors.primary,
     },
     controlBtn: {
-      padding: Spacing.xs,
+      width: 44, height: 44,
       justifyContent: 'center',
       alignItems: 'center',
     },

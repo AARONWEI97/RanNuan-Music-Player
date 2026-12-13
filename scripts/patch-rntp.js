@@ -155,3 +155,33 @@ function patchMusicModule() {
 
 patchMusicService();
 patchMusicModule();
+
+// Keep Android extensions reproducible on npm install and update our own blocks in place.
+function installExtension(file, name, anchor, update) {
+  if (!fs.existsSync(file)) return;
+  const raw = fs.readFileSync(file, 'utf8');
+  const code = fs.readFileSync(path.join(__dirname, 'android', name + '.kt.inc'), 'utf8')
+    .replace(/\r\n/g, '\n').trimEnd();
+  const begin = '    // BEGIN RanNuan ' + name;
+  const end = '    // END RanNuan ' + name;
+  let source = raw.replace(/\r\n/g, '\n');
+  if (source.includes(begin)) {
+    if (!source.includes(end)) throw new Error('Incomplete Kotlin extension: ' + name);
+    source = source.slice(0, source.indexOf(begin)) + source.slice(source.indexOf(end) + end.length + 2);
+  }
+  if (!source.includes(anchor)) throw new Error('Unsupported RNTP source: ' + name);
+  source = update(source).replace(anchor, () => [begin, code, end, '', anchor].join('\n'));
+  if (raw.includes('\r\n')) source = source.replace(/\n/g, '\r\n');
+  if (source !== raw) fs.writeFileSync(file, source);
+}
+
+installExtension(SERVICE_FILE, 'RemoteStep', '    @MainThread\n    fun skip(index: Int)', source => {
+  for (const [button, step] of [['NEXT', 1], ['PREVIOUS', -1]]) {
+    const handler = 'MediaSessionCallback.' + button + ' -> remoteStep(' + step + ')';
+    source = source.replace('MediaSessionCallback.' + button + ' -> emit(MusicEvents.BUTTON_SKIP_' + button + ')', handler);
+    if (!source.includes(handler)) throw new Error('Missing media key handler: ' + button);
+  }
+  return source.replace('fun clear() {\n        player.clear()', 'fun clear() {\n        cancelSteps()\n        player.clear()')
+    .replace('override fun onDestroy() {\n        super.onDestroy()', 'override fun onDestroy() {\n        cancelSteps()\n        stepWake?.let { if (it.isHeld) it.release() }\n        super.onDestroy()');
+});
+installExtension(MODULE_FILE, 'LocalAudio', '    override fun initialize() {', source => source);

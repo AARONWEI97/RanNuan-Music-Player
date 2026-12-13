@@ -1,8 +1,8 @@
-import React, { useMemo } from 'react';
-import { Text, StyleSheet, TouchableOpacity, View } from 'react-native';
-
-import type { ILyricText, IWordData } from '../../types';
+import React, { memo, useEffect, useState } from 'react';
+import { Text, StyleSheet, View } from 'react-native';
+import { usePlayerStore } from '../../store/playerStore';
 import { getWordProgress } from '../../utils/lyricParser';
+import type { ILyricText, IWordData } from '../../types';
 
 interface LyricLineProps {
   data: ILyricText;
@@ -10,183 +10,51 @@ interface LyricLineProps {
   currentTimeMs: number;
   fontSize: number;
   showTranslation: boolean;
-  onPress?: (startTime: number) => void;
+  showRomanization: boolean;
+  simple: boolean;
+  selected: boolean;
 }
 
-function WordByWordText({
-  words,
-  currentTimeMs,
-  isActive,
-  fontSize,
-}: {
-  words: IWordData[];
-  currentTimeMs: number;
-  isActive: boolean;
-  fontSize: number;
-}) {
-  const { wordIndex: activeWordIndex, progress: activeWordProgress } = useMemo(
-    () => getWordProgress(words, currentTimeMs),
-    [words, currentTimeMs]
-  );
-
-  return (
-    <Text style={[styles.wordContainer, { fontSize }]}>
-      {words.map((word, idx) => {
-        const isCurrentWord = isActive && idx === activeWordIndex;
-        const isPastWord = isActive && idx < activeWordIndex;
-
-        if (isCurrentWord) {
-          return (
-            <React.Fragment key={idx}>
-              <Text style={[styles.wordBase, { fontSize, color: 'rgba(255,255,255,0.3)' }]}>
-                {word.text}
-              </Text>
-              <Text
-                style={[
-                  styles.wordHighlight,
-                  { fontSize, width: `${activeWordProgress * 100}%` },
-                ]}
-                numberOfLines={1}
-              >
-                {word.text}
-              </Text>
-            </React.Fragment>
-          );
-        }
-
-        return (
-          <Text
-            key={idx}
-            style={[
-              styles.wordBase,
-              { fontSize },
-              isPastWord ? styles.wordActive : styles.wordInactive,
-            ]}
-          >
-            {word.text}
-          </Text>
-        );
-      })}
-    </Text>
-  );
+function TimedWords({ words, time }: { words: IWordData[]; time: number }) {
+  const playing = usePlayerStore(s => s.isPlay);
+  const rate = usePlayerStore(s => s.playbackRate);
+  const [clock, setClock] = useState(time);
+  useEffect(() => {
+    setClock(time);
+    if (!playing) return;
+    // 仅当前行在两次原生进度事件之间补帧，暂停、切行和隐藏歌词时停止。
+    const start = Date.now();
+    const timer = setInterval(() => setClock(time + Math.min(1000, Date.now() - start) * rate), 80);
+    return () => clearInterval(timer);
+  }, [time, playing, rate]);
+  const { wordIndex, progress } = getWordProgress(words, clock);
+  return <>{words.map((word, i) => {
+    const opacity = i < wordIndex ? 1 : i === wordIndex ? 0.62 + 0.38 * progress : 0.42;
+    return <Text key={i} style={{ color: 'rgba(255,255,255,' + opacity + ')' }}>{word.text}</Text>;
+  })}</>;
 }
 
-export default function LyricLine({
-  data,
-  isActive,
-  currentTimeMs,
-  fontSize,
-  showTranslation,
-  onPress,
+export default memo(function LyricLine({
+  data, isActive, currentTimeMs, fontSize, showTranslation, showRomanization, simple, selected,
 }: LyricLineProps) {
-  const handlePress = () => {
-    if (onPress && data.startTime !== undefined) {
-      onPress(data.startTime);
-    }
+  const secondary = {
+    fontSize: fontSize - 3, lineHeight: Math.ceil(fontSize * 1.4),
+    color: isActive ? '#ffffffd0' : '#ffffff73',
   };
-
-  const textContent = useMemo(() => {
-    if (data.hasWordByWord && data.words && data.words.length > 0) {
-      return (
-        <WordByWordText
-          words={data.words}
-          currentTimeMs={currentTimeMs}
-          isActive={isActive}
-          fontSize={fontSize}
-        />
-      );
-    }
-
-    return (
-      <Text
-        style={[
-          styles.lineText,
-          { fontSize },
-          isActive ? styles.lineActive : styles.lineInactive,
-        ]}
-        numberOfLines={2}
-      >
-        {data.text}
-      </Text>
-    );
-  }, [data, isActive, currentTimeMs, fontSize]);
-
   return (
-    <TouchableOpacity
-      activeOpacity={0.7}
-      onPress={handlePress}
-      disabled={!onPress}
-    >
-      <View style={styles.container}>
-        {textContent}
-        {showTranslation && data.trText ? (
-          <Text
-            style={[
-              styles.translationText,
-              { fontSize: fontSize - 2 },
-              isActive ? styles.translationActive : styles.translationInactive,
-            ]}
-            numberOfLines={2}
-          >
-            {data.trText}
-          </Text>
-        ) : null}
-      </View>
-    </TouchableOpacity>
+    <View style={styles.row}>
+      <Text style={{ textAlign: 'center', fontSize, lineHeight: Math.ceil(fontSize * 1.55),
+        fontWeight: isActive || selected ? '700' : '500', color: isActive || selected ? '#fff' : '#ffffffa6' }}>
+        {isActive && !simple && data.words?.length
+          ? <TimedWords words={data.words} time={currentTimeMs} /> : data.text}
+      </Text>
+      {showRomanization && !!data.romanized && <Text style={[styles.sub, secondary]}>{data.romanized}</Text>}
+      {showTranslation && !!data.trText && <Text style={[styles.sub, secondary]}>{data.trText}</Text>}
+    </View>
   );
-}
+});
 
 const styles = StyleSheet.create({
-  container: {
-    paddingHorizontal: 24,
-    paddingVertical: 8,
-    alignItems: 'center',
-  },
-  lineText: {
-    textAlign: 'center',
-    fontWeight: '500',
-    lineHeight: 28,
-  },
-  lineActive: {
-    color: '#ffffff',
-    fontWeight: '700',
-  },
-  lineInactive: {
-    color: 'rgba(255, 255, 255, 0.5)',
-  },
-  translationText: {
-    textAlign: 'center',
-    marginTop: 2,
-    lineHeight: 20,
-  },
-  translationActive: {
-    color: 'rgba(255, 255, 255, 0.8)',
-  },
-  translationInactive: {
-    color: 'rgba(255, 255, 255, 0.3)',
-  },
-  wordContainer: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    justifyContent: 'center',
-  },
-  wordBase: {
-    fontWeight: '700',
-    lineHeight: 28,
-  },
-  wordActive: {
-    color: '#ffffff',
-  },
-  wordInactive: {
-    color: 'rgba(255, 255, 255, 0.3)',
-  },
-  wordHighlight: {
-    position: 'absolute',
-    left: 0,
-    top: 0,
-    color: '#ffffff',
-    fontWeight: '700',
-    overflow: 'hidden',
-    lineHeight: 28,
-  },
+  row: { paddingHorizontal: 52, paddingVertical: 10, minHeight: 48, justifyContent: 'center' },
+  sub: { textAlign: 'center', marginTop: 2 },
 });

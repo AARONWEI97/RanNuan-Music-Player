@@ -1,200 +1,159 @@
-import React, { useCallback, useEffect, useRef, useMemo } from 'react';
-import {
-  FlatList,
-  View,
-  Text,
-  StyleSheet,
-  Dimensions,
-  NativeScrollEvent,
-  NativeSyntheticEvent,
-} from 'react-native';
-
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { ScrollView, Text, View, Pressable, StyleSheet } from 'react-native';
+import { MaterialCommunityIcons } from '@expo/vector-icons';
+import { useReducedMotion } from 'react-native-reanimated';
+import { useSettingsStore } from '../../store/settingsStore';
+import { formatTime } from '../../utils/format';
+import { centeredLyric, lyricSeekSeconds, pullToCover } from '../../utils/lyricSelection';
 import LyricLine from './LyricLine';
 import type { MusicILyric } from '../../types';
-
-const { height: SCREEN_HEIGHT } = Dimensions.get('window');
-const ITEM_HEIGHT = 56;
-const SCROLL_THRESHOLD = 5000;
 
 interface LyricViewProps {
   lyric: MusicILyric | null;
   currentLineIndex: number;
   currentTimeMs: number;
+  offsetMs: number;
   fontSize: number;
   showTranslation: boolean;
   isLoading: boolean;
-  onSeekTo: (timeMs: number) => void;
-  onOverscrollTop?: () => void;
-  bottomOffset?: number;
-  topOffset?: number;
+  onPlayFrom: (seconds: number) => void;
+  onExit: () => void;
 }
 
 export default function LyricView({
-  lyric,
-  currentLineIndex,
-  currentTimeMs,
-  fontSize,
-  showTranslation,
-  isLoading,
-  onSeekTo,
-  onOverscrollTop,
-  bottomOffset = 0,
-  topOffset = 0,
+  lyric, currentLineIndex, currentTimeMs, offsetMs, fontSize, showTranslation,
+  isLoading, onPlayFrom, onExit,
 }: LyricViewProps) {
-  const flatListRef = useRef<FlatList>(null);
-  const isUserScrollingRef = useRef(false);
-  const scrollTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-  const lines = useMemo(() => lyric?.lrcArray || [], [lyric]);
-
-  useEffect(() => {
-    if (isUserScrollingRef.current) return;
-    if (currentLineIndex < 0 || !flatListRef.current) return;
-
-    flatListRef.current.scrollToIndex({
-      index: currentLineIndex,
-      animated: true,
-      viewPosition: 0.5,
-    });
-  }, [currentLineIndex]);
-
-  const handleScrollBeginDrag = useCallback(() => {
-    isUserScrollingRef.current = true;
-    if (scrollTimeoutRef.current) {
-      clearTimeout(scrollTimeoutRef.current);
+  const list = useRef<ScrollView>(null);
+  const centers = useRef<number[]>([]);
+  const [height, setHeight] = useState(0);
+  const [target, setTarget] = useState<number | null>(null);
+  const manual = useRef(false);
+  const scrollY = useRef(0);
+  const touch = useRef({ x: 0, y: 0, atTop: false, moved: false });
+  const resumeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const reduceMotion = useReducedMotion();
+  const simplified = useSettingsStore(s => s.simpleLyrics);
+  const romanization = useSettingsStore(s => s.showRomanization);
+  const simple = reduceMotion || simplified;
+  const focus = Math.max(0, currentLineIndex);
+  const follow = useCallback(() => {
+    const center = centers.current[focus];
+    if (!manual.current && height && center != null) {
+      list.current?.scrollTo({ y: Math.max(0, center - height / 2), animated: !simple });
     }
+  }, [focus, height, simple]);
+
+  const cancelTimer = useCallback(() => {
+    if (resumeTimer.current) clearTimeout(resumeTimer.current);
+    resumeTimer.current = null;
   }, []);
+  const resume = useCallback(() => {
+    cancelTimer();
+    manual.current = false;
+    setTarget(null);
+  }, [cancelTimer]);
+  useEffect(() => { follow(); }, [follow, target]);
+  useEffect(() => cancelTimer, [cancelTimer]);
 
-  const handleScrollEndDrag = useCallback(
-    (e: NativeSyntheticEvent<NativeScrollEvent>) => {
-      const { contentOffset, velocity } = e.nativeEvent;
-      // Detect overscroll at top: user is at/past the top and swiping down
-      if (
-        onOverscrollTop &&
-        contentOffset.y <= 0 &&
-        velocity &&
-        velocity.y > 0.6
-      ) {
-        onOverscrollTop();
-        return;
-      }
-      if (scrollTimeoutRef.current) {
-        clearTimeout(scrollTimeoutRef.current);
-      }
-      scrollTimeoutRef.current = setTimeout(() => {
-        isUserScrollingRef.current = false;
-      }, SCROLL_THRESHOLD);
-    },
-    [onOverscrollTop]
-  );
+  const selectAt = (y: number) => {
+    scrollY.current = y;
+    if (manual.current) setTarget(centeredLyric(centers.current, y, height));
+  };
+  const endDrag = (y: number) => {
+    if (!manual.current) return;
+    selectAt(y);
+    cancelTimer();
+    resumeTimer.current = setTimeout(resume, 4000);
+  };
+  const exitOnTap = () => {
+    if (!touch.current.moved) onExit();
+  };
 
-  const handleLinePress = useCallback(
-    (startTimeMs: number) => {
-      const timeSec = startTimeMs / 1000;
-      onSeekTo(timeSec);
-    },
-    [onSeekTo]
-  );
-
-  const getItemLayout = useCallback(
-    (_: any, index: number) => ({
-      length: ITEM_HEIGHT,
-      offset: ITEM_HEIGHT * index,
-      index,
-    }),
-    []
-  );
-
-  const renderItem = useCallback(
-    ({ item, index }: { item: (typeof lines)[0]; index: number }) => (
-      <View style={styles.itemContainer}>
-        <LyricLine
-          data={item}
-          isActive={index === currentLineIndex}
-          currentTimeMs={currentTimeMs}
-          fontSize={fontSize}
-          showTranslation={showTranslation}
-          onPress={handleLinePress}
-        />
-      </View>
-    ),
-    [currentLineIndex, currentTimeMs, fontSize, showTranslation, handleLinePress]
-  );
-
-  const keyExtractor = useCallback((_: any, index: number) => String(index), []);
-
-  const scrollContentStyle = useMemo(
-    () => [
-      styles.scrollContent,
-      {
-        paddingTop: SCREEN_HEIGHT * 0.18 + topOffset,
-        paddingBottom: SCREEN_HEIGHT * 0.3 + bottomOffset,
-      },
-    ],
-    [bottomOffset, topOffset]
-  );
-
-  if (isLoading) {
-    return (
-      <View style={styles.centerContainer}>
-        <Text style={styles.loadingText}>歌词加载中...</Text>
-      </View>
-    );
-  }
-
-  if (!lyric || lines.length === 0) {
-    return (
-      <View style={styles.centerContainer}>
-        <Text style={styles.emptyText}>暂无歌词</Text>
-      </View>
-    );
+  if (isLoading || !lyric?.lrcArray.length) {
+    return <Pressable style={styles.center} onPress={onExit} accessibilityRole="button" accessibilityHint="返回封面">
+      <Text style={styles.hint}>{isLoading ? '歌词加载中…' : '暂无歌词'}</Text>
+    </Pressable>;
   }
 
   return (
-    <FlatList
-      ref={flatListRef}
-      data={lines}
-      renderItem={renderItem}
-      keyExtractor={keyExtractor}
-      getItemLayout={getItemLayout}
-      showsVerticalScrollIndicator={false}
-      onScrollBeginDrag={handleScrollBeginDrag}
-      onScrollEndDrag={handleScrollEndDrag}
-      onMomentumScrollEnd={handleScrollEndDrag}
-      contentContainerStyle={scrollContentStyle}
-      initialScrollIndex={currentLineIndex > 0 ? currentLineIndex : 0}
-      onScrollToIndexFailed={(info) => {
-        const wait = new Promise((resolve) => setTimeout(resolve, 100));
-        wait.then(() => {
-          flatListRef.current?.scrollToIndex({
-            index: info.index,
-            animated: true,
-          });
-        });
-      }}
-    />
+    <View style={styles.container} onLayout={e => setHeight(e.nativeEvent.layout.height)}>
+      <ScrollView ref={list} showsVerticalScrollIndicator={false} scrollEventThrottle={16}
+        decelerationRate="fast" contentInsetAdjustmentBehavior="never"
+        onContentSizeChange={() => {
+          if (manual.current) selectAt(scrollY.current);
+          else follow();
+        }}
+        onTouchStart={({ nativeEvent: e }) => {
+          touch.current = { x: e.pageX, y: e.pageY, atTop: scrollY.current <= 2, moved: false };
+        }}
+        onTouchMove={({ nativeEvent: e }) => {
+          const t = touch.current;
+          if (Math.abs(e.pageY - t.y) > 8 || Math.abs(e.pageX - t.x) > 8) t.moved = true;
+        }}
+        onTouchEnd={({ nativeEvent: e }) => {
+          const t = touch.current;
+          if (pullToCover(t.atTop, e.pageX - t.x, e.pageY - t.y)) {
+            t.moved = true;
+            onExit();
+          }
+        }}
+        onScrollBeginDrag={e => {
+          touch.current.moved = true;
+          manual.current = true;
+          cancelTimer();
+          selectAt(e.nativeEvent.contentOffset.y);
+        }}
+        onScroll={e => {
+          if (resumeTimer.current) endDrag(e.nativeEvent.contentOffset.y);
+          else selectAt(e.nativeEvent.contentOffset.y);
+        }}
+        onScrollEndDrag={e => endDrag(e.nativeEvent.contentOffset.y)}
+        onMomentumScrollEnd={e => endDrag(e.nativeEvent.contentOffset.y)}>
+        {/* 把上下留白也放在可点击区域，文字和留白的轻点行为一致。 */}
+        <Pressable accessible={false} onPress={exitOnTap} style={{ paddingVertical: Math.max(0, height / 2 - 24) }}>
+          {lyric.lrcArray.map((line, i) => {
+            const selected = i === target;
+            const seconds = lyricSeekSeconds(lyric.lrcTimeArray[i], offsetMs);
+            const active = target == null && i === currentLineIndex;
+            return (
+              <View key={i} style={[styles.row, selected && styles.selected]} onLayout={event => {
+                const { y, height: rowHeight } = event.nativeEvent.layout;
+                centers.current[i] = y + rowHeight / 2;
+                if (i === focus) follow();
+              }}>
+                <LyricLine data={line} fontSize={fontSize} isActive={active} selected={selected}
+                  simple={simple} showTranslation={showTranslation} showRomanization={romanization}
+                  currentTimeMs={active ? currentTimeMs : 0} />
+                {selected && <>
+                  <Text style={styles.time} numberOfLines={1} adjustsFontSizeToFit>{formatTime(seconds)}</Text>
+                  <Pressable style={styles.jump} accessibilityRole="button"
+                    accessibilityLabel={'从 ' + formatTime(seconds) + ' 播放，' + line.text}
+                    onPress={event => {
+                      event.stopPropagation();
+                      if (touch.current.moved) return;
+                      resume();
+                      onPlayFrom(seconds);
+                    }}>
+                    <MaterialCommunityIcons name="play" size={28} color="#fff" />
+                  </Pressable>
+                </>}
+              </View>
+            );
+          })}
+        </Pressable>
+      </ScrollView>
+    </View>
   );
 }
 
 const styles = StyleSheet.create({
-  scrollContent: {
-    paddingTop: SCREEN_HEIGHT * 0.3,
-  },
-  itemContainer: {
-    height: ITEM_HEIGHT,
-    justifyContent: 'center',
-  },
-  centerContainer: {
-    flex: 1,
-    justifyContent: 'center',
-    alignItems: 'center',
-  },
-  loadingText: {
-    color: 'rgba(255, 255, 255, 0.5)',
-    fontSize: 14,
-  },
-  emptyText: {
-    color: 'rgba(255, 255, 255, 0.3)',
-    fontSize: 16,
-  },
+  container: { flex: 1, overflow: 'hidden' },
+  center: { flex: 1, justifyContent: 'center', alignItems: 'center' },
+  hint: { color: '#ffffffbb', fontSize: 15 },
+  row: { justifyContent: 'center' },
+  selected: { backgroundColor: '#ffffff18', borderRadius: 12 },
+  jump: { position: 'absolute', right: 0, width: 48, height: 48, justifyContent: 'center', alignItems: 'center' },
+  time: { position: 'absolute', left: 4, width: 46, textAlign: 'center', color: '#fff',
+    fontSize: 12, fontWeight: '600', fontVariant: ['tabular-nums'] },
 });

@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   Alert,
   Image,
+  Linking,
   Platform,
   ScrollView,
   StyleSheet,
@@ -13,7 +14,7 @@ import {
   Animated,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { Linking } from 'react-native';
+import { useNavigation } from '@react-navigation/native';
 import { MaterialCommunityIcons } from '@expo/vector-icons';
 
 import { useSettingsStore } from '../store/settingsStore';
@@ -61,11 +62,13 @@ export default function SettingsScreen() {
   const { colors } = useAppTheme();
   const { t } = useTranslation();
   const styles = useMemo(() => createStyles(colors), [colors]);
+  const navigation = useNavigation();
   const insets = useSafeAreaInsets();
 
   // Store
   const theme = useSettingsStore((s) => s.theme);
   const apiBaseUrl = useSettingsStore((s) => s.apiBaseUrl);
+  const { showRomanization, simpleLyrics, lyricSize, lyricOffsetMs } = useSettingsStore();
   const musicQuality = useSettingsStore((s) => s.musicQuality);
   const showLyricTranslation = useSettingsStore((s) => s.showLyricTranslation);
   const autoPlay = useSettingsStore((s) => s.autoPlay);
@@ -311,6 +314,25 @@ export default function SettingsScreen() {
           {renderToggle('自动播放', autoPlay, setAutoPlay, '打开歌曲详情时自动播放')}
           {renderDivider()}
           {renderToggle('显示歌词翻译', showLyricTranslation, setShowLyricTranslation, '歌词界面显示原文与翻译')}
+          {renderDivider()}
+          {renderToggle('显示音译', showRomanization, value => useSettingsStore.setState({ showRomanization: value }), '歌曲提供音译时显示')}
+          {renderDivider()}
+          {renderToggle('简洁歌词', simpleLyrics, value => useSettingsStore.setState({ simpleLyrics: value }), '只高亮当前行，关闭逐字动画')}
+          {renderDivider()}
+          {renderOptionRow('歌词字号', renderSelector([16, 18, 22, 26].map(value => ({
+            value: String(value), label: String(value), labelEn: String(value),
+          })), String(lyricSize), value => useSettingsStore.setState({ lyricSize: Number(value) })))}
+          {renderDivider()}
+          {renderOptionRow('歌词时间', <View style={{ flexDirection: 'row', alignItems: 'center' }}>
+            {([-200, 0, 200] as const).map(step => (
+              <TouchableOpacity key={step} style={{ minHeight: 44, paddingHorizontal: 10, justifyContent: 'center' }}
+                accessibilityLabel={step === 0 ? '重置歌词时间' : step > 0 ? '歌词提前' : '歌词延后'}
+                onPress={() => useSettingsStore.setState({ lyricOffsetMs: step === 0 ? 0 : Math.max(-5000, Math.min(5000, lyricOffsetMs + step)) })}>
+                <Text style={{ color: colors.primary }}>{step === 0 ? (lyricOffsetMs / 1000).toFixed(1) + ' 秒' : step > 0 ? '提前' : '延后'}</Text>
+              </TouchableOpacity>
+            ))}
+          </View>)}
+
         </>
       )}
     </>
@@ -435,7 +457,11 @@ export default function SettingsScreen() {
     <View style={[styles.container, { backgroundColor: colors.background }]}>
       {/* 顶部标题 + Tab 导航 */}
       <View style={[styles.header, { paddingTop: insets.top }]}>
-        <Text style={[styles.headerTitle, { color: colors.text }]}>{t('tab.settings')}</Text>
+        <TouchableOpacity onPress={() => navigation.goBack()} accessibilityRole="button"
+          style={{ flexDirection: 'row', alignItems: 'center', minHeight: 44, alignSelf: 'flex-start' }}>
+          <MaterialCommunityIcons name="chevron-left" size={26} color={colors.text} />
+          <Text style={[styles.headerTitle, { color: colors.text, marginBottom: 0 }]}>{t('tab.settings')}</Text>
+        </TouchableOpacity>
         <ScrollView
           ref={tabScrollRef}
           horizontal

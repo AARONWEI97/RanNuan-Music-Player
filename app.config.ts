@@ -18,7 +18,7 @@ const config: ExpoConfig = {
   ios: {
     supportsTablet: true,
     bundleIdentifier: "com.rannuanmusic.player",
-    buildNumber: "1",
+    buildNumber: "2",
     infoPlist: {
       UIBackgroundModes: ["audio"],
       NSAppTransportSecurity: {
@@ -34,7 +34,7 @@ const config: ExpoConfig = {
     edgeToEdgeEnabled: true,
     predictiveBackGestureEnabled: false,
     package: "com.rannuanmusic.player",
-    versionCode: 1,
+    versionCode: 2,
     permissions: [
       "INTERNET",
       "ACCESS_NETWORK_STATE",
@@ -54,6 +54,7 @@ const config: ExpoConfig = {
   plugins: [
     "./plugins/withAndroidPreview",
     "./plugins/withAndroidMavenMirror",
+    ["expo-media-library", { granularPermissions: ["audio"] }],
     [
       "expo-build-properties",
       {

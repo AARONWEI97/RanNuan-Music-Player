@@ -7,7 +7,7 @@ import { usePlayerStore } from './playerStore';
 import { stopPlayback } from '../services/trackPlayerService';
 import { onPlayModeChanged } from '../services/queueKeeper';
 
-type MinifiedSong = Pick<SongResult, 'id' | 'name' | 'picUrl' | 'dt' | 'duration' | 'source'> & {
+type MinifiedSong = Pick<SongResult, 'id' | 'name' | 'picUrl' | 'dt' | 'duration' | 'localUri' | 'localModified' | 'source'> & {
   ar: { id: number; name: string }[] | undefined;
   al: { id: number; name: string; picUrl?: string } | undefined;
 };
@@ -19,6 +19,8 @@ const minifySong = (s: SongResult): MinifiedSong => ({
   ar: s.ar?.map((a) => ({ id: a.id, name: a.name })),
   al: s.al ? { id: s.al.id, name: s.al.name, picUrl: s.al.picUrl } : undefined,
   source: s.source,
+  localUri: s.localUri,
+  localModified: s.localModified,
   dt: s.dt,
   duration: s.duration,
 });
@@ -35,7 +37,7 @@ interface PlaylistState {
 interface PlaylistActions {
   setPlayList: (list: SongResult[], keepIndex?: boolean) => void;
   addToNextPlay: (song: SongResult) => void;
-  removeFromPlayList: (id: number | string) => void;
+  removeFromPlayList: (id: number | string) => SongResult | undefined;
   clearPlayAll: () => void;
   togglePlayMode: () => void;
   setPlayMode: (mode: number) => void;
@@ -76,7 +78,8 @@ export const usePlaylistStore = create<PlaylistState & PlaylistActions>()(
         const list = [...playList];
         const currentIndex = playListIndex;
 
-        const existingIndex = list.findIndex((item) => item.id === song.id);
+        const existingIndex = list.findIndex((item) => String(item.id) === String(song.id));
+        if (existingIndex === currentIndex) return;
         if (existingIndex !== -1) {
           list.splice(existingIndex, 1);
           const newIndex = existingIndex <= currentIndex ? currentIndex - 1 : currentIndex;
@@ -86,26 +89,31 @@ export const usePlaylistStore = create<PlaylistState & PlaylistActions>()(
           list.splice(currentIndex + 1, 0, song);
           set({ playList: list });
         }
+        void onPlayModeChanged();
       },
 
       removeFromPlayList: (id) => {
-        const { playList } = get();
-        const index = playList.findIndex((item) => item.id === id);
-        if (index === -1) return;
-
-        if (id === usePlayerStore.getState().playMusic?.id) {
-          get().nextPlay();
+        const { playList, playListIndex } = get();
+        const index = playList.findIndex(item => String(item.id) === String(id));
+        if (index < 0) return;
+        if (playList.length === 1) {
+          get().clearPlayAll();
+          return;
         }
-
-        const newPlayList = [...playList];
-        newPlayList.splice(index, 1);
-        set({ playList: newPlayList });
+        const list = playList.slice();
+        list.splice(index, 1);
+        // 删除前面的歌只平移索引。删除当前歌优先选后继，原曲在末尾则回到上一首。
+        const nextIndex = index < playListIndex ? playListIndex - 1 : Math.min(playListIndex, list.length - 1);
+        set({ playList: list, playListIndex: nextIndex });
+        if (index === playListIndex) return list[nextIndex];
+        void onPlayModeChanged();
       },
 
       clearPlayAll: () => {
-        stopPlayback();
-        usePlayerStore.setState({ playMusic: null, playMusicUrl: '', isPlay: false, currentProgress: 0, duration: 0 });
-        set({ playList: [], playListIndex: 0 });
+        void stopPlayback();
+        usePlayerStore.setState({ playMusic: null, playMusicUrl: '', activeSource: null, isPlay: false, isLoading: false, currentProgress: 0, duration: 0 });
+        set({ playList: [], playListIndex: 0, showPlaylistDrawer: false });
+        void onPlayModeChanged();
       },
 
       togglePlayMode: () => {

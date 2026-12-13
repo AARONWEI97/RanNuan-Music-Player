@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ActivityIndicator,
   Animated,
+  BackHandler,
   Dimensions,
   Easing,
   Image,
@@ -10,16 +11,21 @@ import {
   StyleSheet,
   Text,
   TouchableOpacity,
+  useWindowDimensions,
   View,
 } from 'react-native';
-import { useNavigation } from '@react-navigation/native';
+import { useFocusEffect, useNavigation } from '@react-navigation/native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { LinearGradient } from 'expo-linear-gradient';
 import { MaterialCommunityIcons } from '@expo/vector-icons';
 
+import { useSettingsStore, type PlayerLayout } from '../store/settingsStore';
+import { usePlayerStore } from '../store/playerStore';
+import { sourceLabel } from '../services/SongSourceConfigManager';
 import { usePlayer } from '../hooks/usePlayer';
 import { usePlaylist } from '../hooks/usePlaylist';
 import { useFavorite } from '../hooks/useFavorite';
+import { pullToCover } from '../utils/lyricSelection';
 import { useLyric } from '../hooks/useLyric';
 import { useDownload } from '../hooks/useDownload';
 import { useSongActionSheet } from '../hooks/useSongActionSheet';
@@ -29,16 +35,22 @@ import { useAppTheme } from '../theme/ThemeContext';
 import { useAlbumColors } from '../hooks/useAlbumColors';
 import { useDownloadStore } from '../store/downloadStore';
 import LyricView from '../components/lyric/LyricView';
-import PlaylistDrawer from '../components/player/PlaylistDrawer';
+import { useReducedMotion } from 'react-native-reanimated';
 import CommentList from '../components/comment/CommentList';
 import SongActionSheet from '../components/music/SongActionSheet';
 import { showToast } from '../components/ui/Toast';
 import request from '../api/request';
 import { PLAY_MODE_SEQUENTIAL, PLAY_MODE_LOOP, PLAY_MODE_SHUFFLE } from '../constants/config';
 
-const { width: SCREEN_WIDTH, height: SCREEN_HEIGHT } = Dimensions.get('window');
+const { width: SCREEN_WIDTH } = Dimensions.get('window');
 const DISC_SIZE = SCREEN_WIDTH * 0.78;
 const CENTER_HUB = 28;
+const layouts = [
+  { id: 'immersive', name: '沉浸封面', icon: 'image-outline' },
+  { id: 'classic', name: '经典黑胶', icon: 'album' },
+  { id: 'pure', name: '极简', icon: 'circle-outline' },
+  { id: 'lyrics', name: '歌词优先', icon: 'text-box-outline' },
+] as const;
 
 const PLAY_MODE_ICONS: Record<number, React.ComponentProps<typeof MaterialCommunityIcons>['name']> = {
   [PLAY_MODE_SEQUENTIAL]: 'repeat',
@@ -65,7 +77,6 @@ function ProgressBar({
   accentColor: string;
   onSeek: (v: number) => void;
 }) {
-  const barRef = useRef<View>(null);
   const barWidth = useRef(0);
   const barX = useRef(0);
   const isDragging = useRef(false);
@@ -82,24 +93,20 @@ function ProgressBar({
     if (isDragging.current) return;
     if (Date.now() < cooldownUntil.current) return;
     fillAnim.setValue(percentage);
-  }, [percentage]);
+  }, [percentage, fillAnim]);
 
   // Pre-calc layout width once
   const onLayout = useCallback((e: any) => {
     barWidth.current = e.nativeEvent.layout.width;
   }, []);
 
-  const panResponder = useRef(
-    PanResponder.create({
+  const panResponder = useMemo(() => PanResponder.create({
       onStartShouldSetPanResponder: () => true,
       onMoveShouldSetPanResponder: (_, gs) => Math.abs(gs.dx) > 0,
       onPanResponderGrant: (evt) => {
         isDragging.current = true;
-        // ★ 每次开始拖拽时重新测量，防止页面滚动后位置变化
-        barRef.current?.measure((fx, fy, width, height, px, py) => {
-          barX.current = px;
-          barWidth.current = width;
-        });
+        // 子元素不参与命中，locationX 始终相对整个进度条。
+        barX.current = evt.nativeEvent.pageX - evt.nativeEvent.locationX;
         // ★ 立即响应点击位置
         const pct = Math.max(0, Math.min((evt.nativeEvent.pageX - barX.current) / (barWidth.current || 1), 1));
         fillAnim.setValue(pct);
@@ -110,18 +117,17 @@ function ProgressBar({
         fillAnim.setValue(pct);
       },
       onPanResponderRelease: (evt) => {
+        isDragging.current = false;
         if (barWidth.current <= 0) return;
         const pct = Math.max(0, Math.min((evt.nativeEvent.pageX - barX.current) / barWidth.current, 1));
         fillAnim.setValue(pct);
         cooldownUntil.current = Date.now() + 400; // block prop sync while seeking
         onSeek(pct * max);
-        isDragging.current = false;
       },
       onPanResponderTerminate: () => {
         isDragging.current = false;
       },
-    })
-  ).current;
+  }), [fillAnim, max, onSeek]);
 
   // Interpolate fill width (0%–100%) and thumb left
   const fillPct = fillAnim.interpolate({
@@ -138,13 +144,12 @@ function ProgressBar({
 
   return (
     <View
-      ref={barRef}
       style={styles.progressContainer}
       onLayout={onLayout}
       {...panResponder.panHandlers}
     >
       {/* Track */}
-      <View style={styles.progressTrack}>
+      <View pointerEvents="none" style={styles.progressTrack}>
         {/* Fill — driven by Animated.Value */}
         <Animated.View style={[styles.progressFill, { width: fillPct, backgroundColor: accentColor }]} />
         {/* Thumb — driven by Animated.Value */}
@@ -167,17 +172,32 @@ function ProgressBar({
 export default function PlayerScreen() {
   const navigation = useNavigation();
   const insets = useSafeAreaInsets();
-  const { colors, isDog: _isDog } = useAppTheme();
-  const { togglePlayback, next, prev, seekTo, playSong: _playSong, isPlay, playMusic, currentProgress, duration } = usePlayer();
-  const { playMode, togglePlayMode, playList, showPlaylistDrawer, setShowPlaylistDrawer } = usePlaylist();
+  const { colors } = useAppTheme();
+  const { playSong, togglePlayback, next, prev, seekTo, playFromLyric, isPlay, playMusic, currentProgress, duration } = usePlayer();
+  const { playMode, togglePlayMode, playList, setShowPlaylistDrawer } = usePlaylist();
   const playListCount = playList.length;
   const { isFavorite, toggleFavorite } = useFavorite();
-  const { lyric, currentLineIndex, isLoading, fontSize, showTranslation } = useLyric();
+  const { lyric, currentLineIndex, isLoading, fontSize, showTranslation, currentTimeMs, offsetMs } = useLyric();
   const { download, checkDownloaded } = useDownload();
   const { reparseSong, reparseVisible, handleOpenReparse, handleCloseReparse, handleSelectSource } = useReparse();
-  const { actionSong, showSheet, actionItems, handlePress: handleSongMore, handleClose: handleSheetClose } = useSongActionSheet({ onReparse: handleOpenReparse });
+  const { actionSong, showSheet, actionItems, handlePress: handleSongMore, handleClose: handleSheetClose } = useSongActionSheet({ onPlay: playSong, onReparse: handleOpenReparse });
 
-  const [showLyric, setShowLyric] = useState(false);
+  const romanization = useSettingsStore(s => s.showRomanization);
+  const layout = useSettingsStore((s) => s.playerLayout);
+  const setLayout = useSettingsStore((s) => s.setPlayerLayout);
+  const activeSource = usePlayerStore((s) => s.activeSource);
+  const [showLayouts, setShowLayouts] = useState(false);
+  const [showLyric, setShowLyric] = useState(layout === 'lyrics');
+  const reduceMotion = useReducedMotion();
+  const { width, height } = useWindowDimensions();
+  const compact = height - insets.top - insets.bottom < 630;
+  const [previewArt, setPreviewArt] = useState(false);
+  const coverSize = Math.max(100, Math.min(width - 60, height - insets.top - insets.bottom - 380, 460));
+  const chooseLayout = (value: PlayerLayout) => {
+    setLayout(value);
+    setShowLyric(value === 'lyrics');
+    setShowLayouts(false);
+  };
   const [showComments, setShowComments] = useState(false);
   const [prevSongId, setPrevSongId] = useState<string | number | null>(null);
   const [downloadState, setDownloadState] = useState<'idle' | 'downloading' | 'done'>('idle');
@@ -192,12 +212,22 @@ export default function PlayerScreen() {
   const albumArtUrl = playMusic?.picUrl || playMusic?.al?.picUrl || '';
   const albumColors = useAlbumColors(albumArtUrl);
 
-  // ── Lyric overscroll ──
-  const handleLyricOverscrollTop = useCallback(() => setShowLyric(false), []);
-
-  // ── Slide-down dismiss ──
-  const slideAnim = useRef(new Animated.Value(0)).current;
-  const isClosingRef = useRef(false);
+  const exitLyrics = useCallback(() => setShowLyric(false), []);
+  const lyricHeaderGesture = useMemo(() => PanResponder.create({
+    onMoveShouldSetPanResponderCapture: (_, { dx, dy }) => dy > 12 && dy > Math.abs(dx) * 1.5,
+    onPanResponderRelease: (_, { dx, dy }) => { if (pullToCover(true, dx, dy)) exitLyrics(); },
+  }), [exitLyrics]);
+  useFocusEffect(useCallback(() => {
+    if (!showLyric || !playMusic) return;
+    const subscription = BackHandler.addEventListener('hardwareBackPress', () => {
+      exitLyrics();
+      return true;
+    });
+    return () => subscription.remove();
+  }, [showLyric, playMusic, exitLyrics]));
+  useEffect(() => {
+    navigation.setOptions({ gestureEnabled: !showLyric });
+  }, [navigation, showLyric]);
 
   // ═══ Album Art Rotation ═══
   const spinValue = useRef(new Animated.Value(0)).current;
@@ -217,13 +247,13 @@ export default function PlayerScreen() {
   }, [spinValue]);
 
   useEffect(() => {
-    if (isPlay && !showLyric) {
+    if (!reduceMotion && isPlay && !showLyric && layout === 'classic') {
       startSpinAnimation();
     } else {
       spinAnim.current?.stop();
     }
     return () => { spinAnim.current?.stop(); };
-  }, [isPlay, showLyric, startSpinAnimation]);
+  }, [isPlay, showLyric, startSpinAnimation, layout, reduceMotion]);
 
   const spin = spinValue.interpolate({
     inputRange: [0, 1],
@@ -237,7 +267,7 @@ export default function PlayerScreen() {
 
   useEffect(() => {
     const currentId = playMusic?.id;
-    if (currentId && prevSongId !== null && prevSongId !== currentId && !transitionRef.current) {
+    if (!reduceMotion && currentId && prevSongId !== null && prevSongId !== currentId && !transitionRef.current) {
       transitionRef.current = true;
       coverOpacity.setValue(1);
       coverScale.setValue(1);
@@ -259,14 +289,14 @@ export default function PlayerScreen() {
     if (currentId && prevSongId === null) {
       setPrevSongId(currentId);
     }
-  }, [playMusic?.id]);
+  }, [playMusic?.id, prevSongId, coverOpacity, coverScale, reduceMotion]);
 
   // ═══ Play Button Breath Glow ═══
   const glowAnim = useRef(new Animated.Value(0.35)).current;
   const glowAnim2 = useRef(new Animated.Value(0)).current;
 
   useEffect(() => {
-    if (isPlay) {
+    if (isPlay && !reduceMotion) {
       const loop1 = Animated.loop(
         Animated.sequence([
           Animated.timing(glowAnim, { toValue: 1, duration: 1500, easing: Easing.inOut(Easing.ease), useNativeDriver: true }),
@@ -286,28 +316,30 @@ export default function PlayerScreen() {
       glowAnim.setValue(0.35);
       glowAnim2.setValue(0);
     }
-  }, [isPlay]);
+  }, [isPlay, glowAnim, glowAnim2, reduceMotion]);
 
   // ═══ Rainbow shimmer (subtle, rotates opposite direction) ═══
   const shimmerAnim = useRef(new Animated.Value(0)).current;
   useEffect(() => {
+    if (reduceMotion || !isPlay || layout !== 'classic' || showLyric) return;
     const loop = Animated.loop(
       Animated.timing(shimmerAnim, { toValue: 1, duration: 8000, easing: Easing.linear, useNativeDriver: true })
     );
     loop.start();
     return () => loop.stop();
-  }, []);
+  }, [isPlay, layout, showLyric, shimmerAnim, reduceMotion]);
   const shimmerRotate = shimmerAnim.interpolate({ inputRange: [0, 1], outputRange: ['0deg', '360deg'] });
 
   // ── Lyric page fade ──
   const lyricFadeAnim = useRef(new Animated.Value(0)).current;
   useEffect(() => {
     Animated.timing(lyricFadeAnim, {
-      toValue: showLyric ? 1 : 0, duration: 350, easing: Easing.inOut(Easing.ease), useNativeDriver: true,
+      toValue: showLyric ? 1 : 0, duration: reduceMotion ? 0 : 280, easing: Easing.inOut(Easing.ease), useNativeDriver: true,
     }).start();
-  }, [showLyric]);
+  }, [showLyric, lyricFadeAnim, reduceMotion]);
 
-  const isFav = playMusic ? isFavorite(Number(playMusic.id)) : false;
+  const localFile = !!playMusic?.localUri;
+  const isFav = playMusic && !localFile ? isFavorite(Number(playMusic.id)) : false;
   const isDownloaded = playMusic ? checkDownloaded(playMusic.id) : false;
 
   const artistName = useMemo(() => {
@@ -316,12 +348,29 @@ export default function PlayerScreen() {
   }, [playMusic]);
 
   const accentColor = albumColors.accent;
-  const currentTimeMs = currentProgress * 1000;
+  const quality = useSettingsStore(s => s.musicQuality);
+  const qualityLabel = ({ standard: '标准', higher: '较高', exhigh: '极高', lossless: '无损' } as Record<string, string>)[quality];
 
   const handleToggleFavorite = useCallback(() => {
-    if (playMusic) toggleFavorite(Number(playMusic.id));
+    if (playMusic && !playMusic.localUri) toggleFavorite(Number(playMusic.id));
   }, [playMusic, toggleFavorite]);
 
+  const singleTap = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => () => {
+    if (singleTap.current) clearTimeout(singleTap.current);
+    singleTap.current = null;
+  }, [playMusic?.id, layout]);
+  const tapArt = () => {
+    if (localFile) { setShowLyric(true); return; }
+    if (singleTap.current) {
+      clearTimeout(singleTap.current);
+      singleTap.current = null;
+      if (!isFav) handleToggleFavorite();
+    } else {
+      singleTap.current = setTimeout(() => { singleTap.current = null; setShowLyric(true); }, 250);
+    }
+  };
+  const zoomArt = albumArtUrl ? () => setPreviewArt(true) : undefined;
   const handleSeekTo = useCallback((timeSec: number) => seekTo(timeSec), [seekTo]);
 
   const toggleShowLyric = useCallback(() => setShowLyric((p) => !p), []);
@@ -340,36 +389,52 @@ export default function PlayerScreen() {
     }
   }, [playMusic, isDownloaded, downloadTask?.status]);
 
-  // ★ Fetch comment count when song changes
+  // 本地文件没有线上歌曲 ID，也不能沿用上一首的评论数。
   useEffect(() => {
-    if (!playMusic?.id) { setCommentCount(0); return; }
+    setPreviewArt(false);
+    setCommentCount(0);
+    setShowComments(false);
+    if (!playMusic?.id || localFile) return;
+    let cancelled = false;
     request.get('/comment/music', { params: { id: playMusic.id, limit: 0 } })
-      .then((res: any) => setCommentCount(res?.data?.total || 0))
+      .then((res: any) => { if (!cancelled) setCommentCount(res?.data?.total || 0); })
       .catch(() => {});
-  }, [playMusic?.id]);
+    return () => { cancelled = true; };
+  }, [playMusic?.id, localFile]);
 
   const handleDownload = useCallback(() => {
-    if (playMusic && !isDownloaded && downloadState !== 'downloading') {
+    if (playMusic && !playMusic.localUri && !isDownloaded && downloadState !== 'downloading') {
       download(playMusic);
       setDownloadState('downloading');
       showToast({ title: '已加入下载队列', message: `正在下载「${playMusic.name}」`, type: 'info' });
     }
   }, [playMusic, isDownloaded, downloadState, download]);
 
+  // 交给原生导航完成一次收起动画，避免页面和导航各自向下滑动。
   const handleGoBack = useCallback(() => {
-    if (isClosingRef.current) return;
-    isClosingRef.current = true;
-    Animated.timing(slideAnim, {
-      toValue: SCREEN_HEIGHT, duration: 300, useNativeDriver: true,
-    }).start(({ finished }) => {
-      if (finished && navigation.canGoBack()) navigation.goBack();
-    });
-  }, [navigation, slideAnim]);
+    if (navigation.canGoBack()) navigation.goBack();
+  }, [navigation]);
+
+  const queueGesture = useMemo(() => PanResponder.create({
+    onMoveShouldSetPanResponderCapture: (_, { dx, dy }) => dy < -16 && -dy > Math.abs(dx) * 1.5,
+    onPanResponderRelease: (_, { dy }) => { if (dy < -40) setShowPlaylistDrawer(true); },
+  }), [setShowPlaylistDrawer]);
+
+  const artworkGesture = useMemo(() => PanResponder.create({
+    onMoveShouldSetPanResponderCapture: (_, { dx, dy }) => Math.abs(dx) > 14 || dy > 14,
+    onPanResponderRelease: (_, { dx, dy }) => {
+      if (dy > 64 && dy > Math.abs(dx)) handleGoBack();
+      else if (Math.abs(dx) > 54 && Math.abs(dx) > Math.abs(dy)) {
+        if (dx < 0) next();
+        else prev();
+      }
+    },
+  }), [next, prev, handleGoBack]);
 
   // ── Empty player ──
   if (!playMusic) {
     return (
-      <Animated.View style={[styles.container, { transform: [{ translateY: slideAnim }] }]}>
+      <Animated.View style={styles.container}>
         <View style={StyleSheet.absoluteFill}>
           <Image source={require('../../assets/dog-theme/A_dreamy__warm_abstract_backgr_2026-05-18T07-11-30.png')} style={StyleSheet.absoluteFill} resizeMode="cover" />
           <LinearGradient colors={['rgba(0,0,0,0.5)', 'rgba(0,0,0,0.75)', 'rgba(0,0,0,0.9)']} style={StyleSheet.absoluteFill} />
@@ -388,7 +453,7 @@ export default function PlayerScreen() {
   }
 
   return (
-    <Animated.View style={[styles.container, { transform: [{ translateY: slideAnim }] }]}>
+    <Animated.View style={styles.container}>
       {/* ═══ Dynamic Color Background ═══ */}
       <View style={StyleSheet.absoluteFill}>
         {albumArtUrl ? (
@@ -415,76 +480,120 @@ export default function PlayerScreen() {
         />
       </View>
 
+      {layout === 'pure' && <View style={[StyleSheet.absoluteFill, { backgroundColor: '#171719' }]} />}
+
       {/* ═══ Header ═══ */}
-      <View style={[styles.header, { paddingTop: insets.top }]}>
-        <TouchableOpacity onPress={handleGoBack} style={styles.headerBtn}>
+      <View {...(showLyric ? lyricHeaderGesture.panHandlers : {})} style={[styles.header, { paddingTop: insets.top }]}>
+        <TouchableOpacity onPress={showLyric ? exitLyrics : handleGoBack} style={styles.headerBtn}
+          accessibilityLabel={showLyric ? '返回封面' : '收起播放器'}>
           <MaterialCommunityIcons name="chevron-down" size={24} color="rgba(255,255,255,0.9)" />
         </TouchableOpacity>
-        <View style={styles.headerCenter}>
-          <Text style={styles.headerTitle} numberOfLines={1}>{playMusic.name}</Text>
-          <Text style={styles.headerSubtitle} numberOfLines={1}>{artistName}</Text>
-        </View>
-        <TouchableOpacity style={styles.headerBtn} onPress={() => setShowPlaylistDrawer(!showPlaylistDrawer)}>
-          <MaterialCommunityIcons name="playlist-music" size={20} color="rgba(255,255,255,0.75)" />
+        <TouchableOpacity style={styles.headerCenter} onPress={() => setShowLayouts(true)}
+          accessibilityRole="button" accessibilityLabel="切换播放器样式">
+          <View style={styles.layoutLabel}>
+            <MaterialCommunityIcons name="paw" size={14} color="#ffffffae" />
+            <Text style={styles.headerTitle}>{layouts.find((item) => item.id === layout)?.name}</Text>
+            <MaterialCommunityIcons name="chevron-down" size={16} color="#ffffffae" />
+          </View>
+        </TouchableOpacity>
+        <TouchableOpacity style={styles.headerBtn} accessibilityLabel="更多操作"
+          onPress={() => handleSongMore(playMusic, 0)}>
+          <MaterialCommunityIcons name="dots-horizontal" size={22} color="#fff" />
         </TouchableOpacity>
       </View>
 
       {/* ═══ Content Area ═══ */}
       {showLyric ? (
         <Animated.View style={[styles.lyricPageWrap, { opacity: lyricFadeAnim }]}>
-          <View style={styles.lyricBackArea} pointerEvents="box-none">
-            <TouchableOpacity style={styles.lyricBackBtn} onPress={() => setShowLyric(false)} activeOpacity={0.7}>
-              <MaterialCommunityIcons name="chevron-down" size={18} color="rgba(255,255,255,0.45)" />
-              <Text style={styles.lyricBackHint}>下滑返回封面</Text>
+          <View {...lyricHeaderGesture.panHandlers}>
+            <View style={styles.lyricHeading}>
+              <TouchableOpacity onPress={exitLyrics} style={styles.lyricSummary} accessibilityLabel="返回封面">
+                {!!albumArtUrl && <Image source={{ uri: albumArtUrl }} style={styles.lyricArt} />}
+                <View style={{ flex: 1 }}>
+                  <Text numberOfLines={1} style={styles.headerTitle}>{playMusic.name}</Text>
+                  <Text numberOfLines={1} style={styles.headerSubtitle}>{artistName}</Text>
+                </View>
+              </TouchableOpacity>
+              {lyric?.lrcArray.some(line => line.trText) && (
+                <TouchableOpacity accessibilityLabel="显示翻译" accessibilityState={{ selected: showTranslation }}
+                  style={styles.lyricSwitch} onPress={() => useSettingsStore.getState().setShowLyricTranslation(!showTranslation)}>
+                  <Text style={{ color: showTranslation ? '#fff' : '#ffffff80' }}>译</Text>
+                </TouchableOpacity>
+              )}
+              {lyric?.lrcArray.some(line => line.romanized) && (
+                <TouchableOpacity accessibilityLabel="显示音译" accessibilityState={{ selected: romanization }}
+                  style={styles.lyricSwitch} onPress={() => useSettingsStore.setState({ showRomanization: !romanization })}>
+                  <Text style={{ color: romanization ? '#fff' : '#ffffff80' }}>音</Text>
+                </TouchableOpacity>
+              )}
+            </View>
+            <TouchableOpacity onPress={exitLyrics} style={styles.lyricHint} accessibilityRole="button">
+              <MaterialCommunityIcons name="chevron-down" size={16} color="#ffffffd9" />
+              <Text style={styles.lyricHintText} numberOfLines={1} adjustsFontSizeToFit>轻点歌词区或在此下滑返回封面</Text>
             </TouchableOpacity>
           </View>
-          <LyricView
+          <LyricView key={String(playMusic.id)} offsetMs={offsetMs}
             lyric={lyric} currentLineIndex={currentLineIndex} currentTimeMs={currentTimeMs}
             fontSize={fontSize} showTranslation={showTranslation} isLoading={isLoading}
-            onSeekTo={handleSeekTo} onOverscrollTop={handleLyricOverscrollTop} bottomOffset={180}
+            onPlayFrom={seconds => playFromLyric(playMusic.id, seconds)} onExit={exitLyrics}
           />
         </Animated.View>
       ) : (
-        <Animated.View style={[styles.contentArea, { opacity: lyricFadeAnim.interpolate({ inputRange: [0, 1], outputRange: [1, 0] }) }]}>
-          <TouchableOpacity style={styles.discContainer} activeOpacity={1} onPress={toggleShowLyric}>
-            {/* ═══ Picture Disc Vinyl — full-cover album art ═══ */}
-            <View style={styles.discOuter}>
-              {/* Outer glow ring — pulsing with accent color */}
-              <Animated.View style={[styles.discGlow, { opacity: isPlay ? glowAnim : 0.08, shadowColor: accentColor }]} />
+        <Animated.View {...artworkGesture.panHandlers} style={[styles.contentArea, { opacity: lyricFadeAnim.interpolate({ inputRange: [0, 1], outputRange: [1, 0] }) }]}>
+          {layout === 'classic' ? (
+            <TouchableOpacity style={[styles.discContainer, { transform: [{ scale: Math.min(1, coverSize / (DISC_SIZE + 32)) }] }]} activeOpacity={1} onPress={tapArt} onLongPress={zoomArt}>
+              {/* ═══ Picture Disc Vinyl — full-cover album art ═══ */}
+              <View style={styles.discOuter}>
+                {/* Outer glow ring — pulsing with accent color */}
+                <Animated.View style={[styles.discGlow, { opacity: isPlay ? glowAnim : 0.08, shadowColor: accentColor }]} />
 
-              {/* Rotating disc */}
-              <Animated.View style={[styles.discBody, { transform: [{ rotate: spin }] }]}>
-                {/* Album art fills the ENTIRE disc */}
-                <Image source={{ uri: albumArtUrl }} style={styles.discCover} resizeMode="cover" />
+                {/* Rotating disc */}
+                <Animated.View style={[styles.discBody, { transform: [{ rotate: spin }] }]}>
+                  {/* Album art fills the ENTIRE disc */}
+                  {albumArtUrl ? <Image source={{ uri: albumArtUrl }} style={styles.discCover} resizeMode="cover" />
+                    : <MaterialCommunityIcons name="paw" size={78} color="#ffffff60" />}
 
-                {/* Subtle vinyl groove rings overlay */}
-                <View style={styles.grooveOuter} />
-                <View style={styles.grooveMid1} />
-                <View style={styles.grooveMid2} />
-                <View style={styles.grooveInner} />
+                  {/* Subtle vinyl groove rings overlay */}
+                  <View style={styles.grooveOuter} />
+                  <View style={styles.grooveMid1} />
+                  <View style={styles.grooveMid2} />
+                  <View style={styles.grooveInner} />
 
-                {/* Rainbow shimmer arc — subtle iridescent effect */}
-                <Animated.View style={[styles.shimmerArc, { transform: [{ rotate: shimmerRotate }] }]}>
-                  <LinearGradient
-                    colors={['transparent', 'rgba(255,150,200,0.06)', 'rgba(100,180,255,0.07)', 'rgba(150,255,150,0.04)', 'transparent']}
-                    start={{ x: 0, y: 0 }} end={{ x: 1, y: 1 }}
-                    style={StyleSheet.absoluteFill}
-                  />
+                  {/* Rainbow shimmer arc — subtle iridescent effect */}
+                  <Animated.View style={[styles.shimmerArc, { transform: [{ rotate: shimmerRotate }] }]}>
+                    <LinearGradient
+                      colors={['transparent', 'rgba(255,150,200,0.06)', 'rgba(100,180,255,0.07)', 'rgba(150,255,150,0.04)', 'transparent']}
+                      start={{ x: 0, y: 0 }} end={{ x: 1, y: 1 }}
+                      style={StyleSheet.absoluteFill}
+                    />
+                  </Animated.View>
+
+                  {/* Center hub / spindle */}
+                  <View style={styles.centerHub}>
+                    <View style={styles.centerHubRing} />
+                    <View style={styles.centerHubDot} />
+                  </View>
                 </Animated.View>
+              </View>
 
-                {/* Center hub / spindle */}
-                <View style={styles.centerHub}>
-                  <View style={styles.centerHubRing} />
-                  <View style={styles.centerHubDot} />
-                </View>
+              <View style={styles.tapHintRow}>
+                <MaterialCommunityIcons name="text-box-outline" size={13} color="rgba(255,255,255,0.35)" />
+                <Text style={styles.tapHintText}>轻触查看歌词</Text>
+              </View>
+            </TouchableOpacity>
+          ) : (
+            <TouchableOpacity onPress={tapArt} onLongPress={zoomArt} activeOpacity={0.9} accessibilityLabel="查看歌词">
+              <Animated.View style={[styles.squareArt, {
+                width: layout === 'pure' ? coverSize * 0.68 : coverSize,
+                aspectRatio: 1, opacity: coverOpacity, transform: [{ scale: coverScale }],
+                borderRadius: layout === 'pure' ? 8 : 24,
+              }]}>
+                {albumArtUrl ? <Image source={{ uri: albumArtUrl }} resizeMode="cover"
+                  style={[StyleSheet.absoluteFill, { borderRadius: layout === 'pure' ? 8 : 24 }]} />
+                  : <MaterialCommunityIcons name="paw" size={56} color="#ffffff80" />}
               </Animated.View>
-            </View>
-
-            <View style={styles.tapHintRow}>
-              <MaterialCommunityIcons name="text-box-outline" size={13} color="rgba(255,255,255,0.35)" />
-              <Text style={styles.tapHintText}>轻触查看歌词</Text>
-            </View>
-          </TouchableOpacity>
+            </TouchableOpacity>
+          )}
         </Animated.View>
       )}
 
@@ -497,20 +606,21 @@ export default function PlayerScreen() {
       )}
 
       {/* ═══ Bottom Control Panel — Frosted Glass ═══ */}
-      <View style={[styles.controlPanel, { paddingBottom: insets.bottom + 8, backgroundColor: albumColors.muted + 'CC' }]}>
+      <View style={[styles.controlPanel, { paddingBottom: insets.bottom + 8, backgroundColor: showLyric ? '#090a1059' : layout === 'classic' ? albumColors.dark + 'AA' : 'transparent' }]}>
         <View style={[styles.panelTopLine, { backgroundColor: accentColor + '30' }]} />
 
         {/* ── Custom Progress Bar ── */}
         <View style={styles.progressSection}>
-          <ProgressBar value={currentProgress} max={duration > 0 ? duration : 1} accentColor={accentColor} onSeek={handleSeekTo} />
+          <ProgressBar value={currentProgress} max={duration > 0 ? duration : 1} accentColor={showLyric ? '#fff' : accentColor} onSeek={handleSeekTo} />
           <View style={styles.timeRow}>
             <Text style={styles.timeText}>{formatTime(currentProgress)}</Text>
+            {!localFile && activeSource !== 'local' && qualityLabel && <Text style={styles.timeText}>音质偏好 · {qualityLabel}</Text>}
             <Text style={styles.timeText}>{formatTime(duration)}</Text>
           </View>
         </View>
 
         {/* ── Main Controls ── */}
-        <View style={styles.controlsRow}>
+        <View {...queueGesture.panHandlers} style={[styles.controlsRow, { paddingHorizontal: Math.min(32, Math.max(4, (width - 264) / 2)), marginTop: compact ? 2 : 14 }]}>
           {/* Play Mode */}
           <TouchableOpacity style={styles.sideBtn} onPress={togglePlayMode} hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}>
             <MaterialCommunityIcons name={PLAY_MODE_ICONS[playMode] || 'repeat'} size={20} color="rgba(255,255,255,0.55)" />
@@ -539,75 +649,101 @@ export default function PlayerScreen() {
           </TouchableOpacity>
 
           {/* Favorite */}
-          <TouchableOpacity style={styles.sideBtn} onPress={handleToggleFavorite} hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}>
-            <MaterialCommunityIcons name={isFav ? 'heart' : 'heart-outline'} size={21} color={isFav ? accentColor : 'rgba(255,255,255,0.55)'} />
-          </TouchableOpacity>
+          {localFile ? <View style={styles.sideBtn} /> : <TouchableOpacity style={styles.sideBtn} onPress={handleToggleFavorite} hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}>
+            <MaterialCommunityIcons name={isFav ? 'heart' : 'heart-outline'} size={21} color={isFav ? '#ff7087' : '#ffffffbc'} />
+          </TouchableOpacity>}
         </View>
 
         {/* ── Bottom Actions ── */}
-        <View style={[styles.actionBar, { borderTopColor: accentColor + '20' }]}>
-          {/* Download — with loading feedback */}
-          <TouchableOpacity
-            style={styles.actionItem}
-            onPress={handleDownload}
-            disabled={downloadState === 'downloading' || downloadState === 'done'}
-          >
-            {downloadState === 'downloading' ? (
-              <ActivityIndicator size={16} color={accentColor} />
-            ) : (
-              <MaterialCommunityIcons
-                name={downloadState === 'done' ? 'check-circle' : 'download-outline'}
-                size={18}
-                color={downloadState === 'done' ? colors.success : 'rgba(255,255,255,0.45)'}
-              />
-            )}
-            <Text style={[styles.actionLabel, downloadState === 'done' && { color: colors.success }]}>
-              {downloadState === 'downloading' ? '下载中' : downloadState === 'done' ? '已下载' : '下载'}
-            </Text>
-          </TouchableOpacity>
+        <View {...queueGesture.panHandlers} style={[styles.actionBar, { paddingHorizontal: width < 375 ? 6 : 16, marginTop: compact ? 2 : 14, borderTopColor: accentColor + '20' }]}>
+          {!localFile && (
+            <TouchableOpacity
+              style={styles.actionItem}
+              onPress={handleDownload}
+              disabled={downloadState === 'downloading' || downloadState === 'done'}
+            >
+              {downloadState === 'downloading' ? (
+                <ActivityIndicator size={16} color="#fff" />
+              ) : (
+                <MaterialCommunityIcons
+                  name={downloadState === 'done' ? 'check-circle' : 'download-outline'}
+                  size={18}
+                  color={downloadState === 'done' ? '#91efbc' : '#ffffffcc'}
+                />
+              )}
+              <Text style={[styles.actionLabel, downloadState === 'done' && { color: '#91efbc' }]}>
+                {downloadState === 'downloading' ? '下载中' : downloadState === 'done' ? '已下载' : '下载'}
+              </Text>
+            </TouchableOpacity>
+          )}
 
           {/* Lyrics / Cover toggle */}
-          <TouchableOpacity style={styles.actionItem} onPress={toggleShowLyric}>
-            <MaterialCommunityIcons name={showLyric ? 'image-outline' : 'text-box-outline'} size={18} color={showLyric ? accentColor : 'rgba(255,255,255,0.45)'} />
-            <Text style={[styles.actionLabel, showLyric && { color: accentColor }]}>{showLyric ? '封面' : '歌词'}</Text>
+          <TouchableOpacity style={[styles.actionItem, showLyric && styles.coverAction]} onPress={toggleShowLyric}
+            accessibilityRole="button" accessibilityLabel={showLyric ? '返回封面' : '查看歌词'}>
+            <MaterialCommunityIcons name={showLyric ? 'image-outline' : 'text-box-outline'} size={19} color="#fff" />
+            <Text style={[styles.actionLabel, { color: '#fff', fontWeight: '600' }]}>{showLyric ? '封面' : '歌词'}</Text>
           </TouchableOpacity>
+
+          {!localFile && (
+            <TouchableOpacity style={styles.actionItem} onPress={() => setShowComments(true)}>
+              <View>
+                <MaterialCommunityIcons name="comment-text-outline" size={18} color="#ffffffcc" />
+                {commentCount > 0 && (
+                  <View style={[styles.badge, { backgroundColor: accentColor }]}>
+                    <Text style={styles.badgeText}>{commentCount > 99 ? '99+' : commentCount}</Text>
+                  </View>
+                )}
+              </View>
+              <Text style={styles.actionLabel}>评论</Text>
+            </TouchableOpacity>
+          )}
 
           {/* Playlist — with count badge */}
           <TouchableOpacity style={styles.actionItem} onPress={() => setShowPlaylistDrawer(true)}>
             <View>
-              <MaterialCommunityIcons name="playlist-music" size={18} color="rgba(255,255,255,0.45)" />
+              <MaterialCommunityIcons name="playlist-music" size={18} color="#ffffffcc" />
               {playListCount > 0 && (
                 <View style={[styles.badge, { backgroundColor: accentColor }]}>
                   <Text style={styles.badgeText}>{playListCount > 99 ? '99+' : playListCount}</Text>
                 </View>
               )}
             </View>
-            <Text style={styles.actionLabel}>列表</Text>
+            <Text style={styles.actionLabel}>队列</Text>
           </TouchableOpacity>
 
-          {/* Comment — with count badge */}
-          <TouchableOpacity style={styles.actionItem} onPress={() => setShowComments(true)}>
-            <View>
-              <MaterialCommunityIcons name="comment-text-outline" size={18} color="rgba(255,255,255,0.45)" />
-              {commentCount > 0 && (
-                <View style={[styles.badge, { backgroundColor: accentColor }]}>
-                  <Text style={styles.badgeText}>{commentCount > 99 ? '99+' : commentCount}</Text>
-                </View>
-              )}
-            </View>
-            <Text style={styles.actionLabel}>评论</Text>
-          </TouchableOpacity>
-
-          {/* ★ Three-dot menu */}
-          <TouchableOpacity style={styles.actionItem} onPress={() => playMusic && handleSongMore(playMusic, 0)}>
-            <MaterialCommunityIcons name="dots-horizontal" size={18} color="rgba(255,255,255,0.45)" />
-            <Text style={styles.actionLabel}>更多</Text>
+          <TouchableOpacity style={[styles.actionItem, { flex: 1.5 }]} onPress={() => handleOpenReparse(playMusic)}
+            accessibilityLabel={'播放音源，' + sourceLabel(activeSource)} accessibilityRole="button">
+            <MaterialCommunityIcons name="access-point" size={19} color="#ffffffd0" />
+            <Text style={styles.actionLabel} numberOfLines={1} adjustsFontSizeToFit>
+              {activeSource ? '音源 · ' + sourceLabel(activeSource) : '音源'}
+            </Text>
           </TouchableOpacity>
         </View>
       </View>
 
-      {/* Playlist Drawer */}
-      <PlaylistDrawer />
+      <Modal visible={previewArt && !!albumArtUrl} transparent animationType="fade" onRequestClose={() => setPreviewArt(false)}>
+        <TouchableOpacity style={styles.container} activeOpacity={1} onPress={() => setPreviewArt(false)} accessibilityLabel="关闭封面大图">
+          <Image source={{ uri: albumArtUrl }} style={{ flex: 1 }} resizeMode="contain" />
+        </TouchableOpacity>
+      </Modal>
+
+      <Modal visible={showLayouts} transparent animationType="fade" onRequestClose={() => setShowLayouts(false)}>
+        <View style={styles.layoutOverlay}>
+          <TouchableOpacity style={StyleSheet.absoluteFill} onPress={() => setShowLayouts(false)} />
+          <View style={[styles.layoutSheet, { paddingBottom: insets.bottom + 16 }]}>
+            <Text style={styles.songName}>播放器样式</Text>
+            {layouts.map((item) => (
+              <TouchableOpacity key={item.id} style={styles.layoutOption} onPress={() => chooseLayout(item.id)}
+                accessibilityRole="radio" accessibilityState={{ checked: layout === item.id }}>
+                <MaterialCommunityIcons name={item.icon} size={22} color="#fff" />
+                <Text style={[styles.headerTitle, { flex: 1 }]}>{item.name}</Text>
+                {layout === item.id && <MaterialCommunityIcons name="check" size={22} color="#ffd18c" />}
+              </TouchableOpacity>
+            ))}
+          </View>
+        </View>
+      </Modal>
+
 
       {/* ★ Three-dot menu action sheet */}
       <SongActionSheet visible={showSheet} song={actionSong} actions={actionItems} onClose={handleSheetClose} />
@@ -636,8 +772,20 @@ const styles = StyleSheet.create({
 
   // ── Header ──
   header: { flexDirection: 'row', alignItems: 'center', paddingHorizontal: 16, paddingBottom: 6, zIndex: 10 },
-  headerBtn: { width: 38, height: 38, borderRadius: 12, justifyContent: 'center', alignItems: 'center', backgroundColor: 'rgba(255,255,255,0.06)', borderWidth: 0.5, borderColor: 'rgba(255,255,255,0.08)' },
-  headerCenter: { flex: 1, alignItems: 'center' },
+  headerBtn: { width: 44, height: 44, borderRadius: 12, justifyContent: 'center', alignItems: 'center', backgroundColor: 'rgba(255,255,255,0.06)', borderWidth: 0.5, borderColor: 'rgba(255,255,255,0.08)' },
+  headerCenter: { flex: 1, alignItems: 'center', justifyContent: 'center', minHeight: 44 },
+  layoutLabel: { flexDirection: 'row', alignItems: 'center', gap: 7 },
+  layoutOverlay: { flex: 1, justifyContent: 'flex-end', backgroundColor: '#0007' },
+  layoutSheet: { backgroundColor: '#242326', padding: 22, borderTopLeftRadius: 26, borderTopRightRadius: 26 },
+  layoutOption: { flexDirection: 'row', alignItems: 'center', gap: 14, minHeight: 54 },
+  lyricHeading: { flexDirection: 'row', alignItems: 'center', paddingHorizontal: 26, paddingVertical: 8, gap: 12 },
+  lyricSummary: { flex: 1, flexDirection: 'row', alignItems: 'center', gap: 12 },
+  lyricHint: { minHeight: 30, paddingHorizontal: 16, alignItems: 'center', flexDirection: 'row', justifyContent: 'center', gap: 3 },
+  lyricHintText: { fontSize: 12, color: '#ffffffd9', flexShrink: 1 },
+  lyricSwitch: { width: 38, height: 38, alignItems: 'center', justifyContent: 'center', borderRadius: 19, backgroundColor: '#ffffff12' },
+  lyricArt: { width: 44, height: 44, borderRadius: 9 },
+  squareArt: { alignSelf: 'center', backgroundColor: '#232225', alignItems: 'center', justifyContent: 'center',
+    elevation: 10, shadowColor: '#000', shadowOpacity: 0.34, shadowRadius: 22, shadowOffset: { width: 0, height: 10 } },
   headerTitle: { fontSize: 15, fontWeight: '700', color: 'rgba(255,255,255,0.95)', letterSpacing: 0.4 },
   headerSubtitle: { fontSize: 11, marginTop: 1, color: 'rgba(255,255,255,0.4)', letterSpacing: 0.3 },
   emptyContainer: { flex: 1, alignItems: 'center', justifyContent: 'center', gap: 16 },
@@ -696,14 +844,10 @@ const styles = StyleSheet.create({
   // ── Song Info ──
   songInfoSection: { alignItems: 'center', paddingHorizontal: 32, zIndex: 5 },
   songName: { fontSize: 20, fontWeight: '800', color: 'rgba(255,255,255,0.95)', textAlign: 'center', letterSpacing: 0.5, marginBottom: 4 },
-  artistNameText: { fontSize: 13, color: 'rgba(255,255,255,0.45)', textAlign: 'center', letterSpacing: 0.3 },
+  artistNameText: { fontSize: 14, color: 'rgba(255,255,255,0.72)', textAlign: 'center', letterSpacing: 0.3 },
 
   // ── Lyric Page ──
   lyricPageWrap: { flex: 1, zIndex: 5 },
-  lyricBackArea: { position: 'absolute', top: 0, left: 0, right: 0, zIndex: 10, alignItems: 'center', paddingTop: 8 },
-  lyricBackBtn: { flexDirection: 'row', alignItems: 'center', paddingVertical: 6, paddingHorizontal: 14, borderRadius: 14, backgroundColor: 'rgba(0,0,0,0.3)', gap: 4 },
-  lyricBackHint: { fontSize: 11, color: 'rgba(255,255,255,0.3)', letterSpacing: 0.5 },
-
   // ── Control Panel ──
   controlPanel: { zIndex: 5, borderTopLeftRadius: 24, borderTopRightRadius: 24, overflow: 'hidden' },
   panelTopLine: { height: StyleSheet.hairlineWidth, marginBottom: 4 },
@@ -719,7 +863,7 @@ const styles = StyleSheet.create({
     borderWidth: 2, borderColor: '#fff',
   },
   timeRow: { flexDirection: 'row', justifyContent: 'space-between', marginTop: 4 },
-  timeText: { fontSize: 11, color: 'rgba(255,255,255,0.35)', letterSpacing: 0.5 },
+  timeText: { fontSize: 11, color: 'rgba(255,255,255,0.68)', letterSpacing: 0.5 },
 
   // ── Controls Row ──
   controlsRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingHorizontal: 32, marginTop: 14 },
@@ -742,8 +886,9 @@ const styles = StyleSheet.create({
 
   // ── Action Bar ──
   actionBar: { flexDirection: 'row', justifyContent: 'space-around', paddingHorizontal: 24, marginTop: 14, paddingTop: 10, borderTopWidth: StyleSheet.hairlineWidth },
-  actionItem: { alignItems: 'center', gap: 4, paddingHorizontal: 16 },
-  actionLabel: { fontSize: 10, color: 'rgba(255,255,255,0.35)', letterSpacing: 0.3 },
+  actionItem: { flex: 1, minHeight: 44, alignItems: 'center', gap: 4 },
+  coverAction: { backgroundColor: '#ffffff1c', borderRadius: 12, justifyContent: 'center' },
+  actionLabel: { fontSize: 11, color: '#ffffffdc', letterSpacing: 0.3 },
   badge: { position: 'absolute', top: -6, right: -12, minWidth: 18, height: 16, borderRadius: 8, paddingHorizontal: 3, justifyContent: 'center', alignItems: 'center' },
   badgeText: { fontSize: 8, fontWeight: '800', color: '#ffffff' },
 

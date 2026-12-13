@@ -20,14 +20,17 @@ import { useUserStore } from '../store/userStore';
 import { usePlayHistoryStore } from '../store/playHistoryStore';
 import { useDownloadStore } from '../store/downloadStore';
 import { useAppTheme } from '../theme/ThemeContext';
+import { usePlaylist } from '../hooks/usePlaylist';
 import { usePlayer } from '../hooks/usePlayer';
 import { Spacing, BorderRadius } from '../theme/spacing';
 import { Typography } from '../theme/typography';
 import { formatPlayCount } from '../utils/format';
 import { getUserDetail, getUserRecord, getUserAlbumSublist } from '../api/user';
 import { deletePlaylist } from '../api/playlist';
-import type { RootStackScreenProps } from '../types';
-import type { SongResult } from '../types';
+import type { RootStackScreenProps, SongResult } from '../types';
+import { useSettingsStore } from '../store/settingsStore';
+import { arrangeSections } from '../utils/sectionOrder';
+import SectionEditor from '../components/common/SectionEditor';
 import NetworkImage from '../components/common/NetworkImage';
 
 const { width: SCREEN_WIDTH } = Dimensions.get('window');
@@ -55,13 +58,14 @@ export default function UserScreen() {
   const accountInfo = useUserStore((s) => s.accountInfo);
   const socialStatus = useUserStore((s) => s.socialStatus);
   const checkLoginStatus = useUserStore((s) => s.checkLoginStatus);
+  const { playAll } = usePlaylist();
+  const menuOrder = useSettingsStore(s => s.sections.profile);
   const musicHistory = usePlayHistoryStore((s) => s.musicHistory);
   const downloadTasks = useDownloadStore((s) => s.tasks);
   const activeDownloadCount = downloadTasks.filter((t) => t.status === 'downloading' || t.status === 'pending').length;
   const { playSong } = usePlayer();
 
   const scrollViewRef = React.useRef<ScrollView>(null);
-  const [recordSectionY, setRecordSectionY] = useState(0);
 
   const [playlistTab, setPlaylistTab] = useState<PlaylistTab>('created');
   const [userLevel, setUserLevel] = useState<number>(0);
@@ -114,7 +118,7 @@ export default function UserScreen() {
   // Initial login check
   useEffect(() => {
     checkLoginStatus();
-  }, []);
+  }, [checkLoginStatus]);
 
   // Refresh playlists whenever the screen gains focus — ★ 延迟到交互空闲
   useFocusEffect(
@@ -176,15 +180,19 @@ export default function UserScreen() {
       });
       return () => handle.cancel();
     }
-  }, [playlistTab, user, canFetchExtendedData]);
+  }, [playlistTab, user, canFetchExtendedData, albumList.length]);
 
   const handleLogin = useCallback(() => {
     navigation.navigate('Login');
   }, [navigation]);
 
   const handlePlayHistorySong = useCallback((song: SongResult) => {
+    const songs = musicHistory.slice(0, 10);
+    const index = songs.findIndex(item => item.id === song.id);
+    if (index < 0) return;
+    playAll(songs, index);
     playSong(song);
-  }, [playSong]);
+  }, [playAll, playSong, musicHistory]);
 
   const handleDeletePlaylist = useCallback((playlistId: number, playlistName: string) => {
     Alert.alert(
@@ -214,18 +222,18 @@ export default function UserScreen() {
   }, [fetchUserPlaylists]);
 
   const handlePlayRecordSong = useCallback((recordItem: any) => {
-    const song = recordItem.song;
-    if (!song) return;
-    const songResult: SongResult = {
-      id: song.id,
-      name: song.name,
+    const songs = recordSongs.filter(item => item.song).map(({ song }) => ({
+      ...song,
       picUrl: song.al?.picUrl || song.album?.picUrl || '',
-      ar: song.ar || song.artists?.map((a: any) => ({ id: a.id, name: a.name })) || [],
+      ar: song.ar || song.artists || [],
       al: song.al || song.album || { id: 0, name: '', picUrl: '' },
       count: 0,
-    };
-    playSong(songResult);
-  }, [playSong]);
+    }));
+    const index = songs.findIndex(song => song.id === recordItem.song?.id);
+    if (index < 0) return;
+    playAll(songs, index);
+    playSong(songs[index]);
+  }, [playAll, playSong, recordSongs]);
 
   // ─── Not Logged In ───
   const renderNotLoggedIn = () => (
@@ -242,6 +250,10 @@ export default function UserScreen() {
         <Text style={styles.heroSignature}>登录后享受更多功能</Text>
         <TouchableOpacity style={styles.loginButton} onPress={handleLogin}>
           <Text style={styles.loginButtonText}>立即登录</Text>
+        </TouchableOpacity>
+        <TouchableOpacity accessibilityLabel="设置" onPress={() => navigation.navigate('Settings')}
+          style={[styles.settingsButton, { position: 'absolute', top: insets.top + 10, right: 16 }]}>
+          <MaterialCommunityIcons name="cog-outline" size={22} color="#fff" />
         </TouchableOpacity>
       </View>
     </View>
@@ -410,8 +422,12 @@ export default function UserScreen() {
     ];
     return (
       <View style={styles.section}>
+        <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingHorizontal: Spacing.lg }}>
+          <Text style={{ fontSize: 17, fontWeight: '700', color: colors.text }}>我的音乐</Text>
+          <SectionEditor area="profile" items={menuItems} />
+        </View>
         <ScrollView horizontal showsHorizontalScrollIndicator={false} style={styles.quickMenuScroll} contentContainerStyle={styles.quickMenuGrid}>
-          {menuItems.map((item) => (
+          {arrangeSections(menuItems, menuOrder).visible.map((item) => (
             <TouchableOpacity
               key={item.key}
               style={[styles.quickMenuCard, { backgroundColor: colors.surfaceVariant }]}
@@ -619,7 +635,7 @@ export default function UserScreen() {
     if (recordSongs.length === 0) return null;
 
     return (
-      <View style={styles.section} onLayout={(e) => setRecordSectionY(e.nativeEvent.layout.y)}>
+      <View style={styles.section}>
         <View style={styles.sectionHeader}>
           <View style={styles.sectionTitleRow}>
             <View style={[styles.sectionDot, { backgroundColor: '#f59e0b' }]} />
@@ -679,7 +695,7 @@ export default function UserScreen() {
         <View style={styles.sectionHeader}>
           <View style={styles.sectionTitleRow}>
             <View style={[styles.sectionDot, { backgroundColor: '#06b6d4' }]} />
-            <Text style={[styles.sectionTitle, { color: colors.text }]}>听歌排行</Text>
+            <Text style={[styles.sectionTitle, { color: colors.text }]}>最近播放</Text>
           </View>
         </View>
         {recentItems.map((song, index) => (

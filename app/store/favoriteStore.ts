@@ -3,6 +3,7 @@ import { persist, createJSONStorage } from 'zustand/middleware';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 
 interface FavoriteState {
+  ownerId?: number;
   favoriteList: number[];
   dislikeList: number[];
 }
@@ -14,7 +15,6 @@ interface FavoriteActions {
   addToDislikeList: (id: number) => void;
   removeFromDislikeList: (id: number) => void;
   isDisliked: (id: number) => boolean;
-  initializeFavoriteList: (ids: number[]) => void;
 }
 
 export const useFavoriteStore = create<FavoriteState & FavoriteActions>()(
@@ -49,11 +49,6 @@ export const useFavoriteStore = create<FavoriteState & FavoriteActions>()(
 
       isDisliked: (id) => get().dislikeList.includes(id),
 
-      initializeFavoriteList: (ids) => {
-        const { favoriteList } = get();
-        const merged = Array.from(new Set([...favoriteList, ...ids]));
-        set({ favoriteList: merged });
-      },
     }),
     {
       name: 'favorite-store',

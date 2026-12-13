@@ -2,25 +2,25 @@ import { Platform } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import TrackPlayer, { RepeatMode, State, type Track } from 'react-native-track-player';
 
-import request, { setApiBaseUrl } from '../api/request';
+import { setApiBaseUrl } from '../api/request';
 import { PLAY_MODE_LOOP, PLAY_MODE_SEQUENTIAL, PLAY_MODE_SHUFFLE } from '../constants/config';
-import { musicParser, parseMusicUrl } from './musicParserService';
+import { musicParser, type AudioSource } from './musicParserService';
 import { bumpPlayGen, readPlayGen } from './playGen';
 import type { SongResult } from '../types';
 
-/**
- * 锁屏后主界面 JS 会被系统冻住，只有「已经在原生队列里的下一首」能自动开播。
- * 主界面负责立刻把后面几首放进队列；headless PlaybackService 在锁屏后继续补队列。
- * 两个 JS 上下文内存不共享，歌单通过 AsyncStorage 快照传递。
- */
+// 已挂载界面从 store 读取歌单。独立后台运行时通过持久化快照补队。
+let uiAttached = false;
+export function attachQueueUI() {
+  uiAttached = true;
+  return () => { uiAttached = false; };
+}
 
-const AHEAD = 3;
+const AHEAD = 6;
 const EXTRA_CANDIDATES = 5;
 const MAX_FAILS = 5;
 const LOCK_KEY = 'rn-queue-keeper-lock';
 const PLAN_KEY = 'playback-upcoming-v1';
 const SNAPSHOT_KEY = 'playback-snapshot-v1';
-const REMOTE_PREV_KEY = 'remote-prev-once';
 const DEFAULT_API = 'http://139.9.223.233:3000';
 
 type Snapshot = {
@@ -37,24 +37,33 @@ type UpcomingPlan = {
   mode: number;
   anchorId: string;
   ids: string[];
+  candidates?: string[];
 };
-
-type ResolvedTrack = { song: SongResult; url: string };
 
 const g = global as any;
 
 let inflight: Promise<void> | null = null;
 let rerun = false;
+// 如果已经有下一首，曲末事件可取消对更远曲目的等待，把队列锁交还给续播。
+let interruptLookahead: ((reason: string) => void) | null = null;
 let lastPublishedSig = '';
+const changedSources = new Set<string>();
 
-function isHeadless(): boolean {
-  return g.__PB_HEADLESS === true;
+export function refreshQueuedSource(id: string | number) {
+  changedSources.add(String(id));
+  return ensureNativeQueue('source-change');
 }
 
-function toTrack(song: SongResult, url: string) {
+function isHeadless(): boolean {
+  return !uiAttached;
+}
+
+function toTrack(original: SongResult, audio: AudioSource) {
+  const song = audio.localSong ?? original;
   return {
     id: String(song.id),
-    url,
+    url: audio.url,
+    rnSource: audio.source,
     title: song.name || '未知歌曲',
     artist: song.ar?.map((a) => a.name).join(' / ') || '未知歌手',
     album: song.al?.name || '未知专辑',
@@ -93,12 +102,13 @@ async function publishSnapshot(snap: Snapshot): Promise<void> {
     snap.musicQuality,
     snap.enableMusicParsing,
     snap.apiBaseUrl,
-    snap.playList.map((s) => s.id).join(','),
+    JSON.stringify(snap.localUris),
+    snap.playList.map((s) => s.localUri || s.id).join(','),
   ].join('|');
   if (sig === lastPublishedSig) return;
-  lastPublishedSig = sig;
   try {
     await AsyncStorage.setItem(SNAPSHOT_KEY, JSON.stringify(snap));
+    lastPublishedSig = sig;
   } catch (e) {
     console.warn('[Queue] 写入播放快照失败:', e);
   }
@@ -127,7 +137,8 @@ async function readSnapshot(): Promise<Snapshot | null> {
         apiBaseUrl: settings.apiBaseUrl || DEFAULT_API,
         localUris,
       };
-      await publishSnapshot(snap);
+      if (usePlaylistStore.persist.hasHydrated() || snap.playList.length > 0) await publishSnapshot(snap);
+      else return asSnapshot(await readJson(SNAPSHOT_KEY));
       return snap;
     } catch (e) {
       console.warn('[Queue] 读取内存歌单失败，改读快照:', e);
@@ -209,38 +220,9 @@ function extendShuffle(list: SongResult[], activeId: string, plan: UpcomingPlan 
   return rest;
 }
 
-async function resolveUrl(song: SongResult, snap: Snapshot): Promise<string | null> {
-  const local = snap.localUris[String(song.id)];
-  if (local) return local;
-
-  try {
-    const cached = await musicParser.getCachedUrl(song.id);
-    if (cached) return cached;
-  } catch {}
-
-  try {
-    if (snap.apiBaseUrl) setApiBaseUrl(snap.apiBaseUrl);
-    const quality = snap.musicQuality || 'higher';
-    const res = await request.get('/song/url/v1', {
-      params: {
-        id: song.id,
-        level: quality,
-        encodeType: quality === 'lossless' ? 'aac' : 'flac',
-        unblock: true,
-        randomCNIP: true,
-      },
-    });
-    let url = res?.data?.data?.[0]?.url as string | undefined;
-    const isTrial = !!res?.data?.data?.[0]?.freeTrialInfo;
-    if ((isTrial || !url) && snap.enableMusicParsing) {
-      const parsed = await parseMusicUrl(song.id, song, quality, true);
-      if (parsed) url = parsed;
-    }
-    return url || null;
-  } catch (e) {
-    console.warn(`[Queue] 解析 "${song.name}" 失败:`, e);
-    return null;
-  }
+async function resolveAudio(song: SongResult, snap: Snapshot): Promise<AudioSource | null> {
+  if (snap.apiBaseUrl && isHeadless()) setApiBaseUrl(snap.apiBaseUrl);
+  return musicParser.resolvePlayback(song, snap.musicQuality, snap.enableMusicParsing, snap.localUris[String(song.id)]);
 }
 
 async function tryAcquireLock(): Promise<string | null> {
@@ -297,34 +279,24 @@ async function removeTail(activeIdx: number, queueLength: number): Promise<void>
   }
 }
 
-async function isStalled(): Promise<boolean> {
-  const playback = await TrackPlayer.getPlaybackState();
-  const progress = await TrackPlayer.getProgress();
-  const state = playback.state;
-  if (state === State.Playing || state === State.Paused || state === State.Buffering || state === State.Loading) {
-    return false;
-  }
-  if (state === State.Ended) return true;
-  return progress.duration > 1 && progress.position >= progress.duration - 0.8;
+// 随机播放可能多次遇到同一曲目。用原生索引定位，不能取队列中第一次出现的位置。
+async function activeIndex(queue: Track[], activeId: string): Promise<number> {
+  const idx = await TrackPlayer.getActiveTrackIndex();
+  return idx != null && String(queue[idx]?.id) === activeId ? idx : -1;
 }
 
-async function resumeIfEnded(activeId: string): Promise<void> {
-  if (!(await isStalled())) return;
-
+async function resumeIfEnded(activeId: string, gen: string | null): Promise<boolean> {
+  if ((await TrackPlayer.getPlaybackState()).state !== State.Ended) return false;
   const queue = await TrackPlayer.getQueue();
-  const idx = queue.findIndex((t) => String(t.id) === String(activeId));
-  if (idx >= 0 && idx + 1 < queue.length) {
-    console.log(`[Queue] 当前歌曲已结束，从队列续播 "${queue[idx + 1].title}"`);
-    await TrackPlayer.skip(idx + 1);
-    await TrackPlayer.play();
-  }
-}
-
-function rememberPreload(resolved: ResolvedTrack[], list: SongResult[]): void {
-  if (isHeadless() || resolved.length === 0) return;
-  g.__preloadedNextSong = { songId: resolved[0].song.id, url: resolved[0].url };
-  const idx = findIndexById(list, resolved[0].song.id);
-  if (idx >= 0) g.__nextShuffleIndex = idx;
+  const idx = await activeIndex(queue, activeId);
+  if (idx < 0 || !queue[idx + 1] || (await readPlayGen()) !== gen) return false;
+  // 加入曲目后原生引擎可能已自行续播。禁止从暂停、停止、缓冲状态强制跳转。
+  if ((await TrackPlayer.getPlaybackState()).state !== State.Ended) return false;
+  await TrackPlayer.skip(idx + 1);
+  if ((await readPlayGen()) !== gen) return false;
+  await TrackPlayer.play();
+  console.log('[Queue] 曲末续播', activeId, idx, '→', queue[idx + 1].id);
+  return true;
 }
 
 async function runOnce(reason: string): Promise<void> {
@@ -359,7 +331,7 @@ async function runOnce(reason: string): Promise<void> {
     if (liveIndex < 0) return;
 
     const queue = await TrackPlayer.getQueue();
-    const activeIdx = queue.findIndex((t) => String(t.id) === activeId);
+    const activeIdx = await activeIndex(queue, activeId);
     if (activeIdx < 0) return;
 
     const mode = live.playMode;
@@ -371,7 +343,7 @@ async function runOnce(reason: string): Promise<void> {
         await removeTail(activeIdx, queue.length);
         console.log('[Queue] 单曲循环：清空队列尾巴，交给原生重复当前曲');
       }
-      if (await isStalled()) {
+      if ((await TrackPlayer.getPlaybackState()).state === State.Ended && (await readPlayGen()) === genAtStart) {
         await TrackPlayer.seekTo(0);
         await TrackPlayer.play();
         console.log('[Queue] 单曲循环：歌曲已结束，从头重播');
@@ -398,43 +370,72 @@ async function runOnce(reason: string): Promise<void> {
       mode,
       anchorId: activeId,
       ids: candidateIds.slice(0, AHEAD + EXTRA_CANDIDATES),
+      candidates: candidateIds,
     };
 
     const currentTail = tailIds(queue, activeIdx);
+    if (changedSources.size) {
+      // 只刷新已改变偏好的待播歌曲及其后续，保留前面已经就绪的歌曲。
+      const from = currentTail.findIndex(id => changedSources.has(id));
+      changedSources.clear();
+      if (from >= 0) {
+        if (await readPlayGen() !== genAtStart || await TrackPlayer.getActiveTrackIndex() !== activeIdx) return;
+        await removeTail(activeIdx + from, queue.length);
+        currentTail.splice(from);
+      }
+    }
     const headless = isHeadless();
-    const plannedIds = planForSave.ids;
+    let plannedIds = planForSave.ids;
+    // 上一轮主动跳过了无音源曲目，不能每次轮询都删除已可播放的队尾。
+    if (mode === PLAY_MODE_SEQUENTIAL && existingPlan?.mode === mode &&
+        existingPlan.anchorId === activeId && currentTail.length &&
+        existingPlan.candidates?.join(',') === candidateIds.join(',') &&
+        currentTail.every((id, i) => existingPlan.ids[i] === id)) {
+      let cursor = 0;
+      for (const id of currentTail) {
+        const pos = plannedIds.indexOf(id, cursor);
+        if (pos < 0) { cursor = 0; break; }
+        cursor = pos + 1;
+      }
+      if (cursor > 0) plannedIds = [...currentTail, ...plannedIds.slice(cursor)];
+    }
     const tailIsPrefix =
       currentTail.length > 0 && currentTail.every((id, i) => plannedIds[i] === id);
 
+    if (reason.includes('end') || reason === 'play-start') {
+      console.log('[Queue]', reason, activeId, 'index', activeIdx, 'ahead', currentTail.length);
+    }
+    // 曲末事件优先处理已就绪的下一首，不能被余下两首的网络请求阻塞。
+    if (currentTail.length && (tailIsPrefix || headless) && await resumeIfEnded(activeId, genAtStart)) return;
+
     // 尾巴已经是计划的前缀：只补后面缺的，不要先删再加（临近切歌时删尾巴会断档）
     if (tailIsPrefix && currentTail.length >= AHEAD) {
-      await writePlan({ ...planForSave, ids: currentTail });
-      await resumeIfEnded(activeId);
+      if (existingPlan?.anchorId !== activeId || existingPlan.mode !== mode ||
+        existingPlan.ids.join(',') !== currentTail.join(',')) {
+        await writePlan({ ...planForSave, ids: currentTail });
+      }
       return;
     }
 
     // headless 发现尾巴和计划对不上时不改写，避免用过期快照覆盖主界面刚排好的队列
     if (headless && currentTail.length > 0 && !tailIsPrefix) {
-      await resumeIfEnded(activeId);
       return;
     }
 
     const missingIds = tailIsPrefix ? plannedIds.slice(currentTail.length) : plannedIds;
     if (missingIds.length === 0) {
-      await resumeIfEnded(activeId);
       return;
     }
 
     if (!tailIsPrefix && !headless) {
       const queueNow = await TrackPlayer.getQueue();
-      const activeNow = queueNow.findIndex((t) => String(t.id) === activeId);
+      const activeNow = await activeIndex(queueNow, activeId);
       if (activeNow < 0) return;
       if (queueNow.length > activeNow + 1) await removeTail(activeNow, queueNow.length);
     }
 
     // 解析一首就入队一首。用户经常在第一首 URL 返回前就锁屏，不能等后面几首全部解析完。
     const queuedIds = tailIsPrefix ? [...currentTail] : [];
-    const remembered: ResolvedTrack[] = [];
     let fails = 0;
     for (const id of missingIds) {
       if (queuedIds.length >= AHEAD) break;
@@ -442,8 +443,26 @@ async function runOnce(reason: string): Promise<void> {
       if ((await readPlayGen()) !== genAtStart) return;
       const song = live.playList.find((item) => String(item.id) === id);
       if (!song) continue;
-      const url = await resolveUrl(song, live);
-      if (!url) {
+      const pending = resolveAudio(song, live);
+      let audio: AudioSource | null | undefined;
+      try {
+        audio = await Promise.race([
+          pending,
+          new Promise<undefined>((resolve) => {
+            interruptLookahead = (event) => {
+              // 曲末时仍需等待第一首。手动换歌或切换模式后，旧请求不能拖住新队列。
+              if (queuedIds.length || event === 'mode-change' || event === 'source-change') resolve(undefined);
+              else if (event === 'play-start' || event === 'pb-active') {
+                readPlayGen().then((gen) => { if (gen !== genAtStart) resolve(undefined); });
+              }
+            };
+          }),
+        ]);
+      } finally {
+        interruptLookahead = null;
+      }
+      if (audio === undefined) return;
+      if (!audio) {
         fails++;
         console.log(`[Queue] 跳过无音源歌曲 "${song.name}"`);
         if (fails >= MAX_FAILS) break;
@@ -453,30 +472,26 @@ async function runOnce(reason: string): Promise<void> {
       if ((await readPlayGen()) !== genAtStart) return;
 
       const queueNow = await TrackPlayer.getQueue();
-      const activeNow = queueNow.findIndex((t) => String(t.id) === activeId);
+      const activeNow = await activeIndex(queueNow, activeId);
       if (activeNow < 0) return;
       const tailNow = tailIds(queueNow, activeNow);
-      if (headless && tailNow.length > 0 && !tailNow.every((tailId, index) => queuedIds[index] === tailId)) {
+      if (tailNow.length !== queuedIds.length || !tailNow.every((tailId, index) => queuedIds[index] === tailId)) {
         break;
       }
-      if (tailNow.includes(id)) {
-        queuedIds.splice(0, queuedIds.length, ...tailNow);
-        continue;
-      }
-      await TrackPlayer.add(toTrack(song, url));
+      await TrackPlayer.add(toTrack(song, audio));
       queuedIds.push(id);
-      remembered.push({ song, url });
+      if (queuedIds.length === 1 && await resumeIfEnded(activeId, genAtStart)) return;
+      if (!headless && mode === PLAY_MODE_SHUFFLE && queuedIds.length === 1) {
+        g.__nextShuffleIndex = findIndexById(live.playList, id);
+      }
       console.log(`[Queue] ${headless ? '后台补队' : '入队'} "${song.name}" (${reason})`);
     }
 
     if (queuedIds.length > 0) {
-      await writePlan({ mode, anchorId: activeId, ids: queuedIds });
-      if (remembered.length > 0 && String(remembered[0].song.id) === queuedIds[0]) {
-        rememberPreload(remembered, live.playList);
-      }
+      await writePlan({ ...planForSave, ids: queuedIds });
     }
 
-    await resumeIfEnded(activeId);
+    await resumeIfEnded(activeId, genAtStart);
   });
 }
 
@@ -484,6 +499,9 @@ export function ensureNativeQueue(reason: string): Promise<void> {
   if (Platform.OS === 'web') return Promise.resolve();
   if (inflight) {
     rerun = true;
+    if (reason.includes('end') || reason === 'mode-change' || reason === 'source-change' || reason === 'pb-active' || reason === 'play-start') {
+      interruptLookahead?.(reason);
+    }
     return inflight;
   }
   const run = (async () => {
@@ -502,112 +520,57 @@ export function ensureNativeQueue(reason: string): Promise<void> {
   return run;
 }
 
-/**
- * 锁屏「上一首」会同时送到主界面和 headless。
- * 只允许一个上下文在 1 秒内真正切歌，避免亮屏时连跳两首。
- */
-async function acquireRemotePrev(): Promise<boolean> {
-  const token = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
-  try {
-    const existing = await AsyncStorage.getItem(REMOTE_PREV_KEY);
-    if (existing) {
-      const ts = Number(existing.split('-')[0]);
-      if (Number.isFinite(ts) && Date.now() - ts < 1000) return false;
-    }
-    await AsyncStorage.setItem(REMOTE_PREV_KEY, token);
-    await sleep(80);
-    return (await AsyncStorage.getItem(REMOTE_PREV_KEY)) === token;
-  } catch {
-    return true;
-  }
-}
+/** 按键切歌可以在列表末尾绕回。自然播完仍遵循顺序播放的停止规则。 */
+export async function playRemoteStep(direction: number, valid = () => true, anchor?: string): Promise<void> {
+  if (Platform.OS === 'web' || !Number.isSafeInteger(direction) || !direction || !valid()) return;
+  const before = await readPlayGen();
+  const activeIdx = await TrackPlayer.getActiveTrackIndex();
+  if (activeIdx == null || activeIdx < 0) return;
+  const queue = await TrackPlayer.getQueue();
+  const activeId = queue[activeIdx]?.id;
+  if (activeId == null || (anchor != null && String(activeId) !== anchor)) return;
 
-async function syncMainToSong(song: SongResult, index: number): Promise<void> {
-  if (isHeadless()) return;
-  const { usePlaylistStore } = await import('../store/playlistStore');
-  const { usePlayerStore } = await import('../store/playerStore');
-  g.__currentPlayingSongId = song.id;
-  const token = (g.__transitionToken || 0) + 1;
-  g.__transitionToken = token;
-  g.__isPlayTransitioning = true;
-  g.__isActiveTrackSyncing = true;
-  const player = usePlayerStore.getState();
-  player.setPlayMusic(song);
-  player.setIsPlay(true);
-  player.setIsLoading(false);
-  usePlaylistStore.getState().setPlayListIndex(index);
-  g.__isActiveTrackSyncing = false;
-  setTimeout(() => {
-    if (g.__transitionToken === token) g.__isPlayTransitioning = false;
-  }, 400);
-}
-
-/** 通知栏 / 锁屏「上一首」。主界面和后台服务都必须走这里，且只会生效一次。返回是否由本上下文完成切歌。 */
-export async function playRemotePrevious(): Promise<boolean> {
-  if (Platform.OS === 'web') return false;
-  if (!(await acquireRemotePrev())) {
-    console.log('[Queue] 上一首已处理，忽略重复事件');
-    return false;
+  if (queue[activeIdx + direction]) {
+    if (await readPlayGen() !== before || await TrackPlayer.getActiveTrackIndex() !== activeIdx) return;
+    if (valid()) await TrackPlayer.skip(activeIdx + direction);
+    return;
   }
 
   const snap = await readSnapshot();
-  if (!snap || snap.playList.length === 0) return false;
-
-  let activeId: string | undefined;
-  try {
-    activeId = (await TrackPlayer.getActiveTrack())?.id;
-  } catch {}
-
-  let index = findIndexById(snap.playList, activeId);
-  if (index < 0) index = Math.min(snap.playListIndex, snap.playList.length - 1);
-
-  let prevIndex: number;
-  if (snap.playMode === PLAY_MODE_SHUFFLE) {
-    prevIndex = Math.floor(Math.random() * snap.playList.length);
-  } else {
-    prevIndex = (index - 1 + snap.playList.length) % snap.playList.length;
-  }
-
-  const song = snap.playList[prevIndex];
-  if (!song) return false;
-  const url = await resolveUrl(song, snap);
-  if (!url) {
-    console.log(`[Queue] 上一首 "${song.name}" 没有可播放地址`);
-    return false;
-  }
+  if (!snap || !snap.playList.length) return;
+  const index = findIndexById(snap.playList, activeId);
+  if (index < 0) return;
+  const length = snap.playList.length;
+  const offset = snap.playMode === PLAY_MODE_SHUFFLE && length > 1
+    ? 1 + Math.floor(Math.random() * (length - 1))
+    : direction;
+  const target = (index + (offset % length) + length) % length;
+  const song = snap.playList[target];
+  const audio = await resolveAudio(song, snap);
+  if (!audio) return;
+  const playing = await TrackPlayer.getPlayWhenReady();
+  if (await readPlayGen() !== before || await TrackPlayer.getActiveTrackIndex() !== activeIdx ||
+      (await TrackPlayer.getActiveTrack())?.id !== activeId || !valid()) return;
 
   const gen = await bumpPlayGen();
-  await syncMainToSong(song, prevIndex);
-  g.__preloadedNextSong = null;
   g.__nextShuffleIndex = null;
   lastPublishedSig = '';
   await writePlan(null);
-
-  try {
-    const repeatCurrent = snap.playMode === PLAY_MODE_LOOP || (snap.playMode === PLAY_MODE_SHUFFLE && snap.playList.length <= 1);
-    await TrackPlayer.setRepeatMode(repeatCurrent ? RepeatMode.Track : RepeatMode.Off);
-    await TrackPlayer.reset();
-    if ((await readPlayGen()) !== gen) return false;
-    await TrackPlayer.add(toTrack(song, url));
-    if ((await readPlayGen()) !== gen) {
-      await TrackPlayer.reset();
-      return false;
-    }
-    await TrackPlayer.play();
-    console.log(`[Queue] 上一首 → "${song.name}"`);
-  } catch (e) {
-    console.warn('[Queue] 上一首播放失败:', e);
-    return false;
-  }
-
-  await ensureNativeQueue('remote-prev');
-  return true;
+  const repeat = snap.playMode === PLAY_MODE_LOOP || (snap.playMode === PLAY_MODE_SHUFFLE && length === 1);
+  await TrackPlayer.setRepeatMode(repeat ? RepeatMode.Track : RepeatMode.Off);
+  if (await readPlayGen() !== gen || !valid()) return;
+  await TrackPlayer.reset();
+  if (await readPlayGen() !== gen) return;
+  await TrackPlayer.add(toTrack(song, audio));
+  if (await readPlayGen() !== gen) return;
+  if (playing) await TrackPlayer.play();
+  // 界面和自然切歌一样通过 PlaybackActiveTrackChanged 同步。
+  void ensureNativeQueue('play-start');
 }
 
 /** 播放模式切换后丢掉已规划的下一首，按新模式重排原生队列。 */
 export async function onPlayModeChanged(): Promise<void> {
   g.__nextShuffleIndex = null;
-  g.__preloadedNextSong = null;
   lastPublishedSig = '';
   await writePlan(null);
   await ensureNativeQueue('mode-change');

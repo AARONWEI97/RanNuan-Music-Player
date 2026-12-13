@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useRef, useMemo } from 'react';
 import {
   Animated,
   Image,
@@ -38,39 +38,26 @@ interface SongActionSheetProps {
 export default function SongActionSheet({ visible, song, actions, onClose }: SongActionSheetProps) {
   const { colors, isDark } = useAppTheme();
   const insets = useSafeAreaInsets();
-  const styles = useRef(createStyles(colors, isDark)).current;
+  const styles = useMemo(() => createStyles(colors, isDark), [colors, isDark]);
   const slideAnim = useRef(new Animated.Value(0)).current;
-  const [show, setShow] = useState(false);
-
   useEffect(() => {
-    if (visible) {
-      setShow(true);
-      Animated.spring(slideAnim, {
-        toValue: 1,
-        useNativeDriver: true,
-        friction: 8,
-        tension: 80,
-      }).start();
-    } else {
-      Animated.timing(slideAnim, {
-        toValue: 0,
-        duration: 200,
-        useNativeDriver: true,
-      }).start(() => setShow(false));
-    }
-  }, [visible]);
+    if (!visible) { slideAnim.setValue(0); return; }
+    const animation = Animated.spring(slideAnim, { toValue: 1, useNativeDriver: true, friction: 8, tension: 80 });
+    animation.start();
+    return () => animation.stop();
+  }, [visible, slideAnim]);
 
   const artistName = song?.ar?.map((a: any) => a.name).join(' / ') || '未知歌手';
   const coverUrl = song?.picUrl || song?.al?.picUrl || '';
 
-  if (!show) return null;
+  if (!visible) return null;
 
   // ★ Bottom inset: for devices with gesture navigation bar (non-fullscreen),
   // add extra padding so the cancel button isn't hidden behind the nav bar
   const bottomPadding = Math.max(insets.bottom, Platform.OS === 'ios' ? 20 : 16);
 
   return (
-    <Modal transparent visible={show} animationType="none" onRequestClose={onClose} statusBarTranslucent>
+    <Modal transparent visible={visible} animationType="none" onRequestClose={onClose} statusBarTranslucent>
       <TouchableWithoutFeedback onPress={onClose}>
         <View style={styles.overlay}>
           <TouchableWithoutFeedback>
@@ -98,11 +85,8 @@ export default function SongActionSheet({ visible, song, actions, onClose }: Son
               {/* ── Song Header with Cover ── */}
               {song && (
                 <View style={styles.songHeader}>
-                  <Image
-                    source={{ uri: coverUrl }}
-                    style={styles.songCover}
-                    resizeMode="cover"
-                  />
+                  {coverUrl ? <Image source={{ uri: coverUrl }} style={styles.songCover} resizeMode="cover" />
+                    : <MaterialCommunityIcons name="music-note" size={40} color={colors.primary} />}
                   <View style={styles.songInfo}>
                     <Text style={styles.songName} numberOfLines={1}>
                       {song.name}
@@ -115,7 +99,7 @@ export default function SongActionSheet({ visible, song, actions, onClose }: Son
               )}
 
               {/* ── Actions ── */}
-              <ScrollView style={styles.actionsScroll} bounces={false} showsVerticalScrollIndicator={false}>
+              <ScrollView key={actions[0]?.key} style={styles.actionsScroll} bounces={false}>
                 {actions.map((action, idx) => (
                   <TouchableOpacity
                     key={action.key}
@@ -177,7 +161,7 @@ const createStyles = (colors: any, isDark: boolean) =>
       backgroundColor: colors.card || (isDark ? '#1a1a2e' : '#ffffff'),
       borderTopLeftRadius: BorderRadius.xxl,
       borderTopRightRadius: BorderRadius.xxl,
-      maxHeight: '72%',
+      maxHeight: '82%',
     },
     dragHandle: {
       alignItems: 'center',
@@ -219,7 +203,7 @@ const createStyles = (colors: any, isDark: boolean) =>
       marginTop: 2,
     },
     actionsScroll: {
-      maxHeight: 280,
+      flexShrink: 1,
     },
     actionItem: {
       flexDirection: 'row',
@@ -236,6 +220,7 @@ const createStyles = (colors: any, isDark: boolean) =>
       marginRight: Spacing.md,
     },
     actionLabel: {
+      flexShrink: 1,
       fontSize: 15,
       color: colors.text,
     },

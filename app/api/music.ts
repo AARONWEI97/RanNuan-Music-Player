@@ -52,13 +52,18 @@ export const getMusicUrl = async (id: number, isDownloaded: boolean = false) => 
   });
 };
 
-export const getMusicDetail = (ids: Array<number>) => {
+export const getMusicDetail = (ids: number[]) => {
   return request.get('/song/detail', { params: { ids: ids.join(',') } });
 };
 
 export const getMusicLrc = async (id: number) => {
-  const res = await request.get<ApiLyric>('/lyric/new', { params: { id } });
-  return res;
+  try {
+    const res = await request.get<ApiLyric>('/lyric/new', { params: { id } });
+    const data = res.data;
+    if ([data?.yrc, data?.klyric, data?.lrc].some(field =>
+      typeof field?.lyric === 'string' && /^\s*\[\d+[:,]\d+/m.test(field.lyric))) return res;
+  } catch { /* 兼容仅部署旧歌词接口的服务 */ }
+  return request.get<ApiLyric>('/lyric', { params: { id } });
 };
 
 export const getParsingMusicUrl = async (

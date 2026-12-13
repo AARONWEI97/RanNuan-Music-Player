@@ -1,6 +1,6 @@
 {
   "name": "rannuan-music-player",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "A cross-platform NetEase Cloud Music player built with React Native + Expo",
   "main": "index.ts",
   "scripts": {
@@ -12,6 +12,7 @@
     "dev": "concurrently \"npm run api\" \"expo start\"",
     "dev:web": "concurrently \"npm run api\" \"expo start --web\"",
     "postinstall": "node scripts/patch-zustand.js && node scripts/patch-rntp.js",
+    "test:playback": "node --test scripts/playback.test.cjs",
     "typecheck": "tsc --noEmit",
     "lint": "expo lint"
   },

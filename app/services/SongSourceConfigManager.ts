@@ -12,9 +12,6 @@ interface SongSourceConfig {
   updatedAt: number;
 }
 
-// 内存缓存，避免频繁读 AsyncStorage
-const configCache = new Map<string, SongSourceConfig | null>();
-
 // 当前会话中已尝试过的音源（播放同一首歌时避免重复失败）
 const triedSourcesMap = new Map<string, Set<string>>();
 
@@ -22,9 +19,6 @@ export const SourceConfigManager = {
   /** 获取某首歌的专属音源配置 */
   async getConfig(songId: string | number): Promise<SongSourceConfig | null> {
     const key = `${KEY_PREFIX}${songId}`;
-    const cached = configCache.get(key);
-    if (cached !== undefined) return cached;
-
     try {
       const sourcesJson = await AsyncStorage.getItem(key);
       const type = await AsyncStorage.getItem(key + TYPE_SUFFIX);
@@ -35,19 +29,15 @@ export const SourceConfigManager = {
           type: (type === MANUAL_TYPE ? MANUAL_TYPE : AUTO_TYPE),
           updatedAt: Date.now(),
         };
-        configCache.set(key, config);
         return config;
       }
     } catch {}
-    configCache.set(key, null);
     return null;
   },
 
   /** 设置自定义音源 */
   async setConfig(songId: string | number, sources: string[], type: 'manual' | 'auto' = 'manual') {
     const key = `${KEY_PREFIX}${songId}`;
-    const config: SongSourceConfig = { sources, type, updatedAt: Date.now() };
-    configCache.set(key, config);
     // 标记为手动时清除已尝试记录
     if (type === 'manual') triedSourcesMap.delete(String(songId));
     try {
@@ -59,7 +49,6 @@ export const SourceConfigManager = {
   /** 清除自定义配置（恢复全局默认） */
   async clearConfig(songId: string | number) {
     const key = `${KEY_PREFIX}${songId}`;
-    configCache.delete(key);
     triedSourcesMap.delete(String(songId));
     try {
       await AsyncStorage.multiRemove([key, key + TYPE_SUFFIX, key + TRIED_SUFFIX]);
@@ -110,11 +99,19 @@ export const SourceConfigManager = {
 
 /** 可用音源注册表 — 与 /song/url/match 的 source 参数对齐 */
 export const AVAILABLE_SOURCES = [
-  { key: 'bodian', label: '波动',    icon: 'radio' as const,    color: '#ff6600' },
+  { key: 'netease', label: '网易云', icon: 'cloud' as const, color: '#ec4141' },
+  { key: 'bodian', label: '波点',    icon: 'radio' as const,    color: '#ff6600' },
   { key: 'qq',     label: 'QQ 音乐', icon: 'music-circle' as const, color: '#12b886' },
   { key: 'migu',   label: '咪咕',    icon: 'music-note' as const,   color: '#ff8c00' },
   { key: 'kugou',  label: '酷狗',    icon: 'music-note' as const,   color: '#2979ff' },
   { key: 'kuwo',   label: '酷我',    icon: 'music-note' as const,   color: '#ffa500' },
-  { key: 'pyncmd', label: '网易云',  icon: 'cloud' as const,       color: '#ec4141' },
+  { key: 'pyncmd', label: '网易云备用', icon: 'cloud' as const,       color: '#ec4141' },
   { key: 'gdmusic',label: 'GD 音乐', icon: 'google' as const,      color: '#4285f4' },
 ] as const;
+
+export function sourceLabel(source?: string | null): string {
+  if (source === 'trial') return '网易云试听';
+  if (source === 'local') return '本地文件';
+  if (source === 'lxMusic') return '落雪音乐';
+  return AVAILABLE_SOURCES.find((item) => item.key === source)?.label ?? '未知来源';
+}

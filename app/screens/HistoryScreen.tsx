@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { View, Text, ActivityIndicator, Modal, StyleSheet, RefreshControl, TouchableOpacity } from 'react-native';
+import { View, Text, ActivityIndicator, StyleSheet, RefreshControl, TouchableOpacity } from 'react-native';
 import { useNavigation } from '@react-navigation/native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { MaterialCommunityIcons } from '@expo/vector-icons';
@@ -10,11 +10,7 @@ import { usePlayer } from '../hooks/usePlayer';
 import { usePlaylist } from '../hooks/usePlaylist';
 import { useAppTheme } from '../theme/ThemeContext';
 import SongList from '../components/music/SongList';
-import SongActionSheet from '../components/music/SongActionSheet';
-import CommentList from '../components/comment/CommentList';
-import { useSongActionSheet } from '../hooks/useSongActionSheet';
-import { useReparse } from '../hooks/useReparse';
-import SourcePickerModal from '../components/player/SourcePickerModal';
+import { useTrackMenu } from '../components/music/useTrackMenu';
 import { Spacing } from '../theme/spacing';
 import type { SongResult } from '../types';
 
@@ -36,6 +32,7 @@ export default function HistoryScreen() {
       const data: any[] = res?.data?.allData || [];
       const mapped = data.map((d: any) => ({
         id: d.song?.id || 0,
+        mv: d.song?.mv || d.song?.mvid,
         name: d.song?.name || '未知',
         ar: (d.song?.ar || []).map((a: any) => ({ name: a.name, id: a.id })),
         al: { name: d.song?.al?.name || '', id: d.song?.al?.id || 0, picUrl: d.song?.al?.picUrl || '' } as any,
@@ -51,8 +48,7 @@ export default function HistoryScreen() {
     playAll(songs, idx); playSong(song);
   }, [songs, playAll, playSong]);
 
-  const { reparseSong, reparseVisible, handleOpenReparse, handleCloseReparse, handleSelectSource } = useReparse();
-  const { actionSong, showSheet, actionItems, handlePress: handleSongMore, handleClose, commentSongId, showComments, setShowComments } = useSongActionSheet({ onReparse: handleOpenReparse });
+  const { open: handleSongMore, overlays } = useTrackMenu({ onPlay: handleSongPress });
 
   if (loading) {
     return (
@@ -85,20 +81,7 @@ export default function HistoryScreen() {
           refreshControl={<RefreshControl refreshing={refreshing} onRefresh={() => { setRefreshing(true); fetchData(); }} colors={[colors.primary]} />}
         />
       )}
-      <SongActionSheet visible={showSheet} song={actionSong} actions={actionItems} onClose={handleClose} />
-      <SourcePickerModal song={reparseSong} visible={reparseVisible} onClose={handleCloseReparse} onSelectSource={handleSelectSource} />
-      <Modal visible={showComments} animationType="slide" onRequestClose={() => setShowComments(false)}>
-        <View style={[styles.commentModal, { backgroundColor: colors.background, paddingTop: insets.top }]}>
-          <View style={styles.commentHeader}>
-            <TouchableOpacity onPress={() => setShowComments(false)}>
-              <MaterialCommunityIcons name="chevron-left" size={26} color={colors.text} />
-            </TouchableOpacity>
-            <Text style={[styles.commentTitle, { color: colors.text }]}>歌曲评论</Text>
-            <View style={{ width: 40 }} />
-          </View>
-          <CommentList songId={Number(commentSongId)} type="music" />
-        </View>
-      </Modal>
+      {overlays}
     </View>
   );
 }
@@ -111,7 +94,4 @@ const styles = StyleSheet.create({
   title: { flex: 1, fontSize: 18, fontWeight: '700', textAlign: 'center' },
   empty: { flex: 1, alignItems: 'center', justifyContent: 'center', gap: 12 },
   emptyText: { fontSize: 15 },
-  commentModal: { flex: 1 },
-  commentHeader: { flexDirection: 'row', alignItems: 'center', paddingHorizontal: Spacing.md, paddingBottom: Spacing.sm },
-  commentTitle: { flex: 1, fontSize: 18, fontWeight: '700', textAlign: 'center' },
 });

@@ -66,6 +66,10 @@ export interface ILyric {
   qfy: boolean;
   lrc: Lrc;
   klyric: Lrc;
+  yrc?: Lrc;
+  ytlrc?: Lrc;
+  romalrc?: Lrc;
+  yromalrc?: Lrc;
   tlyric: Lrc;
   code: number;
 }

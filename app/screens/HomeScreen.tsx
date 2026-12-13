@@ -1,10 +1,13 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { useTrackMenu } from '../components/music/useTrackMenu';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
   Dimensions,
   Image,
   InteractionManager,
+  Platform,
+  Linking,
   Pressable,
   RefreshControl,
   ScrollView,
@@ -13,7 +16,7 @@ import {
   TouchableOpacity,
   View,
 } from 'react-native';
-import { useNavigation } from '@react-navigation/native';
+import { useFocusEffect, useNavigation, useRoute, type RouteProp } from '@react-navigation/native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { MaterialCommunityIcons } from '@expo/vector-icons';
 import { LinearGradient } from 'expo-linear-gradient';
@@ -23,28 +26,25 @@ import { usePlaylist } from '../hooks/usePlaylist';
 import { useAppTheme } from '../theme/ThemeContext';
 import { Spacing, BorderRadius } from '../theme/spacing';
 import { Typography } from '../theme/typography';
-import { getBanners, getPersonalizedPlaylist, getRecommendMusic, getHotSinger, getPersonalizedMV, getDayRecommend, getPersonalFM, getNewAlbum } from '../api/home';
+import { getMusicDetail } from '../api/music';
+import { discoverBanners, type BannerItem, getPersonalizedPlaylist, getRecommendMusic, getHotSinger, getPersonalizedMV, getDayRecommend, getPersonalFM, getNewAlbum } from '../api/home';
 import { getToplist } from '../api/list';
+import { usePlayerStore } from '../store/playerStore';
 import { useUserStore } from '../store/userStore';
-import { useSearchStore } from '../store/searchStore';
+import { usePlayHistoryStore } from '../store/playHistoryStore';
 import { useSettingsStore } from '../store/settingsStore';
+import { arrangeSections } from '../utils/sectionOrder';
+import SectionEditor from '../components/common/SectionEditor';
 import NetworkImage from '../components/common/NetworkImage';
-import type { SongResult, RootStackScreenProps } from '../types';
+import type { SongResult, RootStackParamList, RootStackScreenProps } from '../types';
 
 const { width: SCREEN_WIDTH } = Dimensions.get('window');
 const CARD_GAP = 10;
 const CARD_COLUMNS = 2;
 const CARD_SIZE = (SCREEN_WIDTH - Spacing.lg * 2 - CARD_GAP) / CARD_COLUMNS;
 
-// Quick nav card grid: 2 rows x 3 columns
+// 发现页一行三个入口
 const NAV_CARD_WIDTH = (SCREEN_WIDTH - Spacing.lg * 2 - 10 * 2) / 3;
-
-interface BannerItem {
-  imageUrl: string;
-  targetId: number;
-  targetType: number;
-  typeTitle: string;
-}
 
 interface PlaylistItem {
   id: number;
@@ -72,6 +72,14 @@ function formatPlayCount(count: number): string {
   return String(count);
 }
 
+const homeItems = [
+  { key: 'daily', label: '每日推荐' },
+  { key: 'shortcuts', label: '私人 FM 与探索新歌' },
+  { key: 'recent', label: '继续收听' },
+  { key: 'playlists', label: '推荐歌单' },
+  { key: 'artists', label: '常听歌手' },
+] as const;
+
 function getGreeting(): string {
   const hour = new Date().getHours();
   if (hour < 6) return '夜深了';
@@ -84,166 +92,112 @@ function getGreeting(): string {
 export default function HomeScreen() {
   const { colors } = useAppTheme();
   const styles = useMemo(() => createStyles(colors), [colors]);
-  const navigation = useNavigation<RootStackScreenProps<'Home'>['navigation']>();
+  const navigation = useNavigation<RootStackScreenProps<'Home' | 'Discover'>['navigation']>();
   const insets = useSafeAreaInsets();
   const { playSong } = usePlayer();
   const { playAll } = usePlaylist();
   const user = useUserStore((s) => s.user);
-  const setSearchValue = useSearchStore((s) => s.setSearchValue);
+  const route = useRoute<RouteProp<RootStackParamList, 'Home' | 'Discover'>>();
+  const discover = route.name === 'Discover';
+  const newSongsAt = route.params?.newSongsAt;
+  const scroll = useRef<ScrollView>(null);
+  const [songsTop, setSongsTop] = useState<number>();
+  const recent = usePlayHistoryStore((s) => s.musicHistory);
+  const homeOrder = useSettingsStore(s => s.sections.home);
+  const frequent = useMemo(() => {
+    const artists = new Map<number, ArtistItem & { count: number }>();
+    for (const song of recent) {
+      for (const artist of song.ar ?? song.artists ?? song.song?.artists ?? []) {
+        if (!artist.id || artist.id <= 0) continue;
+        const old = artists.get(artist.id);
+        if (old) old.count++;
+        else artists.set(artist.id, {
+          id: artist.id, name: artist.name, count: 1,
+          picUrl: artist.picUrl || artist.img1v1Url || song.picUrl || song.al?.picUrl,
+        });
+      }
+    }
+    return [...artists.values()].sort((a, b) => b.count - a.count).slice(0, 10);
+  }, [recent]);
+  const requestId = useRef(0);
+  const accountId = discover ? undefined : user?.userId;
 
   const [banners, setBanners] = useState<BannerItem[]>([]);
   const [playlists, setPlaylists] = useState<PlaylistItem[]>([]);
   const [recommendSongs, setRecommendSongs] = useState<SongResult[]>([]);
   const [hotSingers, setHotSingers] = useState<ArtistItem[]>([]);
   const [newAlbums, setNewAlbums] = useState<AlbumItem[]>([]);
-  const [dailyRecommendSongs, setDailyRecommendSongs] = useState<SongResult[]>([]);
+  const [dailySongs, setDailySongs] = useState<SongResult[]>([]);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState(false);
   const [activeBannerIndex, setActiveBannerIndex] = useState(0);
 
-  // Cover images for quick nav cards — from dedicated APIs
+  // 发现页快捷入口封面
   const [toplistCover, setToplistCover] = useState('');
   const [mvCover, setMvCover] = useState('');
-  const [dailyRecommendCover, setDailyRecommendCover] = useState('');
-  const [personalFMCover, setPersonalFMCover] = useState('');
-
   const fetchData = useCallback(async () => {
-    try {
-      setError(false);
-      const [bannersRes, playlistsRes, songsRes, singersRes, toplistRes, mvRes, dayRecommendRes, fmRes, albumRes] = await Promise.allSettled([
-        getBanners(2),
-        getPersonalizedPlaylist(6),
-        getRecommendMusic({ limit: 20 }),
-        getHotSinger({ offset: 0, limit: 10 }),
-        getToplist(),
-        getPersonalizedMV(),
-        getDayRecommend(),
-        getPersonalFM(),
-        getNewAlbum(),
-      ]);
-
-      let anySuccess = false;
-
-      if (bannersRes.status === 'fulfilled') {
-        anySuccess = true;
-        const data = bannersRes.value?.data?.banners;
-        if (Array.isArray(data)) {
-          setBanners(
-            data.map((b: any) => ({
-              imageUrl: b.imageUrl || b.pic,
-              targetId: b.targetId,
-              targetType: b.targetType,
-              typeTitle: b.typeTitle,
-            }))
-          );
-        }
-      }
-
-      if (playlistsRes.status === 'fulfilled') {
-        anySuccess = true;
-        const data = playlistsRes.value?.data?.result;
-        if (Array.isArray(data)) {
-          setPlaylists(
-            data.map((p: any) => ({
-              id: p.id,
-              name: p.name,
-              picUrl: p.picUrl,
-              playCount: p.playCount || 0,
-            }))
-          );
-        }
-      }
-
-      if (songsRes.status === 'fulfilled') {
-        anySuccess = true;
-        const data = songsRes.value?.data?.result;
-        if (Array.isArray(data)) {
-          setRecommendSongs(data);
-        }
-      }
-
-      if (singersRes.status === 'fulfilled') {
-        anySuccess = true;
-        const data = singersRes.value?.data?.artists;
-        if (Array.isArray(data)) {
-          setHotSingers(
-            data.map((a: any) => ({
-              id: a.id,
-              name: a.name,
-              picUrl: a.picUrl || a.img1v1Url,
-            }))
-          );
-        }
-      }
-
-      // New Albums
-      if (albumRes.status === 'fulfilled') {
-        anySuccess = true;
-        const data = albumRes.value?.data?.albums;
-        if (Array.isArray(data)) {
-          setNewAlbums(
-            data.slice(0, 10).map((a: any) => ({
-              id: a.id,
-              name: a.name,
-              picUrl: a.picUrl || a.blurPicUrl,
-              artistName: a.artist?.name || '未知歌手',
-            }))
-          );
-        }
-      }
-
-      // Toplist cover for 排行榜 nav card
-      if (toplistRes.status === 'fulfilled') {
-        const list = toplistRes.value?.data?.list;
-        if (Array.isArray(list) && list.length > 0) {
-          setToplistCover(list[0].coverImgUrl || '');
-        }
-      }
-
-      // Personalized MV cover for MV nav card
-      if (mvRes.status === 'fulfilled') {
-        const result = mvRes.value?.data?.result;
-        if (Array.isArray(result) && result.length > 0) {
-          setMvCover(result[0].picUrl || '');
-        }
-      }
-
-      // Daily recommend cover for 每日推荐 nav card
-      if (dayRecommendRes.status === 'fulfilled') {
-        const dailySongs = dayRecommendRes.value?.data?.data?.dailySongs;
-        if (Array.isArray(dailySongs) && dailySongs.length > 0) {
-          setDailyRecommendCover(dailySongs[0].al?.picUrl || dailySongs[0].picUrl || '');
-          setDailyRecommendSongs(dailySongs);
-        }
-      }
-
-      // Personal FM cover for nav card
-      if (fmRes.status === 'fulfilled') {
-        const data = fmRes.value?.data?.data;
-        if (Array.isArray(data) && data.length > 0) {
-          setPersonalFMCover(data[0].album?.picUrl || data[0].picUrl || '');
-        }
-      }
-
-      if (!anySuccess) {
-        setError(true);
-      }
-    } catch {
-      setError(true);
-    } finally {
-      setLoading(false);
-      setRefreshing(false);
+    const id = ++requestId.current;
+    setError(false);
+    // 分区展示，只有刷新指示器需要等待本页请求全部完成。
+    async function section<T>(promise: Promise<T>, apply: (data: T) => void) {
+      const data = await promise;
+      if (id === requestId.current) apply(data);
     }
-  }, []);
+    const jobs: Promise<void>[] = [];
+    if (discover) {
+      jobs.push(
+        section(discoverBanners(Platform.OS), setBanners),
+        section(getRecommendMusic({ limit: 20 }), ({ data }) => {
+          if (!Array.isArray(data?.result) || !data.result.length) throw new Error('暂时没有新歌');
+          setRecommendSongs(data.result.map(item => ({
+            ...item, ar: item.ar ?? item.song?.artists ?? item.artists ?? [],
+            al: item.al ?? item.song?.album ?? item.album,
+            dt: item.dt ?? item.song?.duration ?? item.duration,
+          })));
+        }),
+        section(getHotSinger({ offset: 0, limit: 10 }), ({ data }) => setHotSingers((data?.artists ?? []).map((a: any) => ({
+          id: a.id, name: a.name, picUrl: a.picUrl || a.img1v1Url,
+        })))),
+        section(getNewAlbum(), ({ data }) => setNewAlbums((data?.albums ?? []).slice(0, 10).map((a: any) => ({
+          id: a.id, name: a.name, picUrl: a.picUrl || a.blurPicUrl, artistName: a.artist?.name || '未知歌手',
+        })))),
+        section(getToplist(), ({ data }) => setToplistCover(data?.list?.[0]?.coverImgUrl ?? '')),
+        section(getPersonalizedMV(), ({ data }) => setMvCover(data?.result?.[0]?.picUrl ?? '')),
+      );
+    } else {
+      jobs.push(section(getPersonalizedPlaylist(6), ({ data }) => setPlaylists(data?.result ?? [])));
+      if (accountId) {
+        jobs.push(section(getDayRecommend(), ({ data }) => setDailySongs(data?.data?.dailySongs ?? [])));
+      } else setDailySongs([]);
+    }
+    const results = await Promise.allSettled(jobs);
+    if (id !== requestId.current) return;
+    setError(results.some((result) => result.status === 'rejected'));
+    setLoading(false);
+    setRefreshing(false);
+  }, [discover, accountId]);
 
   useEffect(() => {
-    // ★ 延迟到交互空闲时加载数据，避免阻塞 UI 渲染
-    const handle = InteractionManager.runAfterInteractions(() => {
-      fetchData();
-    });
-    return () => handle.cancel();
+    const invalidate = () => { requestId.current++; };
+    setDailySongs([]);
+    const handle = InteractionManager.runAfterInteractions(() => { fetchData(); });
+    return () => {
+      invalidate();
+      handle.cancel();
+    };
   }, [fetchData]);
+
+  // 首页快捷入口只定位一次，等待轮播、歌手和新碟加载完，避免上方内容改变位置。
+  useFocusEffect(useCallback(() => {
+    if (!discover || !newSongsAt || loading) return;
+    if (recommendSongs.length && songsTop == null) return;
+    const frame = requestAnimationFrame(() => {
+      scroll.current?.scrollTo({ y: recommendSongs.length ? songsTop : 0, animated: true });
+      navigation.setParams({ newSongsAt: undefined });
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [discover, newSongsAt, loading, recommendSongs.length, songsTop, navigation]));
 
   const onRefresh = useCallback(() => {
     setRefreshing(true);
@@ -258,153 +212,267 @@ export default function HomeScreen() {
     [recommendSongs, playAll, playSong]
   );
 
+  const menu = useTrackMenu({ onPlay: handlePlaySong });
   const handleBannerScroll = useCallback((e: any) => {
     const offsetX = e.nativeEvent.contentOffset.x;
     const index = Math.round(offsetX / SCREEN_WIDTH);
     setActiveBannerIndex(index);
   }, []);
 
-  // Banner click handler - navigate based on targetType
-  const handleBannerPress = useCallback(
-    (banner: BannerItem) => {
-      if (!banner.targetId) return;
-      switch (banner.targetType) {
-        case 1000: // 歌单
-          navigation.navigate('PlaylistDetail', { id: banner.targetId });
-          break;
-        case 1002: // 歌手
-          navigation.navigate('ArtistDetail', { id: banner.targetId });
-          break;
-        case 1003: // 专辑
-          navigation.navigate('AlbumDetail', { id: banner.targetId });
-          break;
-        case 1004: // MV
-          navigation.navigate('MvPlayer', { id: banner.targetId });
-          break;
-      }
-    },
-    [navigation]
-  );
-
-  // Helper: navigate to Search tab with a pre-filled keyword
-  const navigateToSearch = useCallback(
-    (keyword: string) => {
-      setSearchValue(keyword);
-      navigation.navigate('Search');
-    },
-    [setSearchValue, navigation]
-  );
-
-  // Quick nav items — each card uses a dedicated, non-duplicating cover source
-  // Row 1: 心动模式, 每日推荐, 私人FM
-  // Row 2: 排行榜, MV, 歌单广场
-  const quickNavItems = useMemo(
-    () => [
-      {
-        icon: 'music-note-plus' as const,
-        label: '推荐新歌',
-        coverUrl: recommendSongs[0]?.picUrl || recommendSongs[0]?.al?.picUrl || '',
-        onPress: () => {
-          if (recommendSongs.length > 0) {
-            playAll(recommendSongs, 0);
-            playSong(recommendSongs[0]);
-          }
-        },
-      },
-      {
-        icon: 'calendar-clock' as const,
-        label: '每日推荐',
-        coverUrl: dailyRecommendCover,
-        onPress: () => {
-          if (!user) {
-            navigation.navigate('Login');
+  const bannerRequest = useRef(0);
+  const handleBannerPress = async ({ targetId: id, targetType, url }: BannerItem) => {
+    const token = ++bannerRequest.current;
+    const current = usePlayerStore.getState().playMusic;
+    try {
+      if (id > 0) {
+        switch (targetType) {
+          case 1: {
+            const { data } = await getMusicDetail([id]);
+            if (token !== bannerRequest.current || !navigation.isFocused() || usePlayerStore.getState().playMusic !== current) return;
+            const track = data?.songs?.[0];
+            if (!track) throw new Error();
+            const song = { ...track, picUrl: track.al?.picUrl || '' };
+            playAll([song], 0);
+            await playSong(song);
             return;
           }
-          navigation.navigate('DailyRecommend');
-        },
-      },
-      {
-        icon: 'radio' as const,
-        label: '私人FM',
-        coverUrl: personalFMCover,
-        onPress: async () => {
-          try {
-            // Call /personal_fm multiple times to gather enough songs (each call returns ~3)
-            const results = await Promise.all([
-              getPersonalFM(),
-              getPersonalFM(),
-              getPersonalFM(),
-              getPersonalFM(),
-            ]);
-            const fmSongs: SongResult[] = [];
-            for (const res of results) {
-              const data = res?.data?.data;
-              if (Array.isArray(data)) {
-                for (const s of data) {
-                  fmSongs.push({
-                    id: s.id,
-                    name: s.name,
-                    picUrl: s.album?.picUrl || s.picUrl || '',
-                    ar: s.artists?.map((a: any) => ({ id: a.id, name: a.name })) || [],
-                    al: s.album || { id: 0, name: '', picUrl: '' },
-                    count: 0,
-                  });
-                }
-              }
-            }
-            if (fmSongs.length > 0) {
-              playAll(fmSongs, 0);
-              playSong(fmSongs[0]);
-            }
-          } catch {
-            // silently fail
-          }
-        },
-      },
-      {
-        icon: 'trophy' as const,
-        label: '排行榜',
-        coverUrl: toplistCover,
-        onPress: () => navigation.navigate('Toplist'),
-      },
-      {
-        icon: 'television-classic' as const,
-        label: 'MV',
-        coverUrl: mvCover,
-        onPress: () => navigation.navigate('MvList'),
-      },
-      {
-        icon: 'playlist-music' as const,
-        label: '歌单广场',
-        coverUrl: hotSingers[0]?.picUrl || '',
-        onPress: () => navigation.navigate('PlaylistSquare'),
-      },
-    ],
-    [recommendSongs, navigation, dailyRecommendCover, dailyRecommendSongs, personalFMCover, toplistCover, mvCover, hotSingers, user, playAll, playSong, navigateToSearch]
-  );
+          case 1000: return navigation.navigate('PlaylistDetail', { id });
+          case 100:
+          case 1002: return navigation.navigate('ArtistDetail', { id });
+          case 10:
+          case 1003: return navigation.navigate('AlbumDetail', { id });
+          case 1004: return navigation.navigate('MvPlayer', { id });
+        }
+      }
+      if (url) await Linking.openURL(url);
+      else Alert.alert('该活动暂不支持在应用内打开');
+    } catch { Alert.alert('暂时无法打开，请稍后重试'); }
+  };
 
-  if (loading) {
-    return (
-      <View style={[styles.container, styles.centerContent]}>
-        <ActivityIndicator size="large" color={colors.primary} />
-      </View>
-    );
-  }
+  const playFM = async () => {
+    if (!user) return navigation.navigate('Login');
+    try {
+      const results = await Promise.allSettled([getPersonalFM(), getPersonalFM(), getPersonalFM()]);
+      const unique = new Map<number, SongResult>();
+      for (const result of results) {
+        if (result.status !== 'fulfilled') continue;
+        for (const s of result.value.data?.data ?? []) {
+          unique.set(s.id, {
+            id: s.id, name: s.name, picUrl: s.album?.picUrl || s.picUrl || '',
+            ar: s.artists ?? [], al: s.album, count: 0, dt: s.duration,
+          });
+        }
+      }
+      const songs = Array.from(unique.values());
+      if (!songs.length) throw new Error();
+      playAll(songs, 0);
+      playSong(songs[0]);
+    } catch {
+      Alert.alert('私人 FM 暂时不可用', '请稍后重试');
+    }
+  };
 
-  if (error) {
-    return (
-      <View style={[styles.container, styles.centerContent]}>
-        <MaterialCommunityIcons name="alert-circle-outline" size={48} color={colors.textSecondary} />
-        <Text style={[styles.errorText, { color: colors.textSecondary }]}>加载失败</Text>
-        <TouchableOpacity style={styles.retryButton} onPress={fetchData}>
-          <Text style={styles.retryText}>重试</Text>
+  const featured = dailySongs[0];
+  const featuredCover = featured?.al?.picUrl || featured?.picUrl;
+  const quickNavItems = [
+    {
+      icon: 'trophy' as const,
+      label: '排行榜',
+      coverUrl: toplistCover,
+      onPress: () => navigation.navigate('Toplist'),
+    },
+    {
+      icon: 'television-classic' as const,
+      label: 'MV',
+      coverUrl: mvCover,
+      onPress: () => navigation.navigate('MvList'),
+    },
+    {
+      icon: 'playlist-music' as const,
+      label: '歌单广场',
+      coverUrl: hotSingers[0]?.picUrl || '',
+      onPress: () => navigation.navigate('PlaylistSquare'),
+    },
+  ];
+
+  const artists = discover ? hotSingers : frequent;
+  const sections = {
+    daily: () => (
+      <View style={styles.featuredCard}>
+        {featuredCover ? <NetworkImage uri={featuredCover} style={StyleSheet.absoluteFillObject} />
+          : <Image source={require('../../assets/dog-theme/A_dreamy__warm_abstract_backgr_2026-05-18T07-11-30.png')}
+              style={[StyleSheet.absoluteFill, { width: '100%', height: '100%' }]} />}
+        <LinearGradient style={StyleSheet.absoluteFill} colors={['#10101418', '#101014d9']} />
+        <TouchableOpacity style={{ flex: 1 }} onPress={() => navigation.navigate(user ? 'DailyRecommend' : 'Login')}>
+          <Text style={styles.today}>{new Date().getMonth() + 1} 月 {new Date().getDate()} 日</Text>
+          <View style={{ flex: 1 }} />
+          <Text style={styles.featureTitle}>每日推荐</Text>
+          <Text style={styles.featureSubtitle} numberOfLines={1}>
+            {dailySongs.length ? dailySongs[0].name + ' 等 ' + dailySongs.length + ' 首' : user ? '查看今天的歌单' : '登录后收听专属歌单'}
+          </Text>
+        </TouchableOpacity>
+        <TouchableOpacity style={styles.featurePlay} accessibilityLabel="播放每日推荐" onPress={() => {
+          if (!dailySongs.length) return navigation.navigate(user ? 'DailyRecommend' : 'Login');
+          playAll(dailySongs, 0);
+          playSong(dailySongs[0]);
+        }}>
+          <MaterialCommunityIcons name="play" size={30} color="#242022" />
         </TouchableOpacity>
       </View>
-    );
-  }
+    ),
+    shortcuts: () => (
+      <View style={styles.shortcuts}>
+        <TouchableOpacity style={styles.shortcut} onPress={playFM}>
+          <MaterialCommunityIcons name="radio" size={21} color={colors.primary} />
+          <Text style={styles.shortcutLabel}>私人 FM</Text>
+        </TouchableOpacity>
+        <TouchableOpacity style={styles.shortcut} onPress={() => navigation.navigate('Discover', { newSongsAt: Date.now() })}>
+          <MaterialCommunityIcons name="compass-outline" size={21} color={colors.primary} />
+          <Text style={styles.shortcutLabel}>探索新歌</Text>
+        </TouchableOpacity>
+      </View>
+    ),
+    recent: () => !!recent.length && (
+      <View style={styles.section}>
+        <TouchableOpacity style={styles.sectionHeader} onPress={() => navigation.navigate('History')}>
+          <Text style={[styles.sectionTitle, { color: colors.text }]}>继续收听</Text>
+          <MaterialCommunityIcons name="chevron-right" size={20} color={colors.textSecondary} />
+        </TouchableOpacity>
+        <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.recentRow}>
+          {recent.slice(0, 10).map((song, index) => (
+            <TouchableOpacity key={song.id} style={{ width: 106 }} onPress={() => {
+              playAll(recent.slice(0, 10), index);
+              playSong(song);
+            }}>
+              <NetworkImage uri={song.picUrl || song.al?.picUrl} style={styles.recentArt} />
+              <Text style={styles.recentName} numberOfLines={1}>{song.name}</Text>
+            </TouchableOpacity>
+          ))}
+        </ScrollView>
+      </View>
+    ),
+    playlists: () => !!playlists.length && (
+      <View style={styles.section}>
+        <View style={styles.sectionHeader}>
+          <View style={styles.sectionTitleRow}>
+            <View style={[styles.sectionDot, { backgroundColor: colors.primary }]} />
+            <Text style={[styles.sectionTitle, { color: colors.text }]}>推荐歌单</Text>
+          </View>
+          <TouchableOpacity style={styles.moreBtn} onPress={() => navigation.navigate('PlaylistSquare')}>
+            <Text style={[styles.moreText, { color: colors.textSecondary }]}>更多</Text>
+            <MaterialCommunityIcons name="chevron-right" size={18} color={colors.textSecondary} />
+          </TouchableOpacity>
+        </View>
+        <View style={styles.playlistGrid}>
+          {playlists.map((item) => (
+            <TouchableOpacity
+              key={item.id}
+              style={styles.playlistCard}
+              activeOpacity={0.7}
+              onPress={() => navigation.navigate('PlaylistDetail', { id: item.id })}
+            >
+              <View style={styles.playlistCoverWrapper}>
+                <NetworkImage uri={item.picUrl} style={styles.playlistCover} />
+                <LinearGradient
+                  colors={['transparent', 'rgba(0,0,0,0.5)']}
+                  style={styles.playlistCoverGradient}
+                />
+                <View style={styles.playCountBadge}>
+                  <MaterialCommunityIcons name="play" size={10} color="#ffffff" />
+                  <Text style={styles.playCountText}>{formatPlayCount(item.playCount)}</Text>
+                </View>
+                <View style={styles.playCircleOverlay}>
+                  <MaterialCommunityIcons name="play" size={20} color="#fff" />
+                </View>
+              </View>
+              <Text style={[styles.playlistName, { color: colors.text }]} numberOfLines={2}>{item.name}</Text>
+            </TouchableOpacity>
+          ))}
+        </View>
+      </View>
+    ),
+    artists: () => !!artists.length && (
+      <View style={styles.section}>
+        <View style={styles.sectionHeader}>
+          <View style={styles.sectionTitleRow}>
+            <View style={[styles.sectionDot, { backgroundColor: '#22c55e' }]} />
+            <Text style={[styles.sectionTitle, { color: colors.text }]}>{discover ? '热门歌手' : '常听歌手'}</Text>
+          </View>
+          <TouchableOpacity style={styles.moreBtn} onPress={() => navigation.navigate('ArtistList')}>
+            <Text style={[styles.moreText, { color: colors.textSecondary }]}>更多</Text>
+            <MaterialCommunityIcons name="chevron-right" size={18} color={colors.textSecondary} />
+          </TouchableOpacity>
+        </View>
+        <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.artistScroll}>
+          {artists.map((artist) => (
+            <TouchableOpacity
+              key={artist.id}
+              style={styles.artistCard}
+              activeOpacity={0.7}
+              onPress={() => navigation.navigate('ArtistDetail', { id: artist.id })}
+            >
+              <View style={styles.artistAvatarWrap}>
+                <NetworkImage uri={artist.picUrl} style={styles.artistAvatar} />
+                <LinearGradient
+                  colors={['transparent', 'rgba(0,0,0,0.15)']}
+                  style={styles.artistAvatarGradient}
+                />
+              </View>
+              <Text style={[styles.artistName, { color: colors.text }]} numberOfLines={1}>{artist.name}</Text>
+            </TouchableOpacity>
+          ))}
+        </ScrollView>
+      </View>
+    ),
+    songs: () => !!recommendSongs.length && (
+      <View style={styles.section} onLayout={e => setSongsTop(e.nativeEvent.layout.y)}>
+        <View style={styles.sectionHeader}>
+          <View style={styles.sectionTitleRow}>
+            <View style={[styles.sectionDot, { backgroundColor: '#f59e0b' }]} />
+            <Text style={[styles.sectionTitle, { color: colors.text }]}>推荐新歌</Text>
+          </View>
+          <TouchableOpacity
+            style={styles.playAllBtn}
+            onPress={() => {
+              if (recommendSongs.length > 0) {
+                playAll(recommendSongs, 0);
+                playSong(recommendSongs[0]);
+              }
+            }}
+          >
+            <MaterialCommunityIcons name="play-circle" size={18} color={colors.primary} />
+            <Text style={[styles.playAllText, { color: colors.primary }]}>播放全部</Text>
+          </TouchableOpacity>
+        </View>
+        {recommendSongs.slice(0, 20).map((song, index) => (
+          <TouchableOpacity
+            key={String(song.id)}
+            style={[styles.songItem, { borderBottomColor: colors.divider }]}
+            activeOpacity={0.6}
+            onPress={() => handlePlaySong(song, index)}
+          >
+            <Text style={[styles.songIndex, { color: index < 3 ? colors.primary : colors.textTertiary }]}>
+              {String(index + 1).padStart(2, '0')}
+            </Text>
+            <NetworkImage uri={song.picUrl || song.al?.picUrl} style={styles.songCover} />
+            <View style={styles.songInfo}>
+              <Text style={[styles.songName, { color: colors.text }]} numberOfLines={1}>{song.name}</Text>
+              <Text style={[styles.songArtist, { color: colors.textSecondary }]} numberOfLines={1}>
+                {song.ar?.map((a: any) => a.name).join(' / ') || song.song?.artists?.map((a: any) => a.name).join(' / ') || song.artists?.map((a: any) => a.name).join(' / ') || '未知歌手'}
+              </Text>
+            </View>
+            <TouchableOpacity accessibilityLabel="更多操作" hitSlop={10} onPress={() => menu.open(song, index)}>
+              <MaterialCommunityIcons name="dots-horizontal" size={23} color={colors.textTertiary} />
+            </TouchableOpacity>
+          </TouchableOpacity>
+        ))}
+      </View>
+    ),
+  };
 
   return (
     <View style={styles.container}>
+      {menu.overlays}
       {/* ═══ Fixed Header ═══ */}
       <View style={[styles.fixedHeader, { paddingTop: insets.top }]}>
         <View style={styles.headerRow}>
@@ -417,26 +485,41 @@ export default function HomeScreen() {
               />
             </TouchableOpacity>
             <View style={styles.headerTextWrap}>
-              <Text style={styles.headerGreeting}>{getGreeting()}</Text>
+              <Text style={styles.headerGreeting}>{discover ? '发现' : getGreeting()}</Text>
               <Text style={styles.headerName} numberOfLines={1}>
-                {user?.nickname || '发现好音乐'}
+                {discover ? '榜单、新碟与推荐新歌' : user?.nickname || '发现好音乐'}
               </Text>
             </View>
           </View>
-          <Pressable style={styles.headerSearchBtn} onPress={() => navigation.navigate('Search')}>
+          {!discover && <SectionEditor area="home" items={homeItems} />}
+          <Pressable accessibilityLabel="搜索" style={styles.headerSearchBtn} onPress={() => navigation.navigate('Search')}>
             <MaterialCommunityIcons name="magnify" size={22} color={colors.text} />
           </Pressable>
         </View>
       </View>
 
       {/* ═══ Scrollable Content ═══ */}
-      <ScrollView
+      <ScrollView ref={scroll}
         contentContainerStyle={{ paddingBottom: 130 }}
         refreshControl={<RefreshControl refreshing={refreshing} onRefresh={onRefresh} colors={[colors.primary]} />}
         showsVerticalScrollIndicator={false}
       >
-        {/* ═══ Quick Nav — Cover Image Cards (3x2) ═══ */}
-        <View style={styles.navGrid}>
+        {!discover && arrangeSections(homeItems, homeOrder).visible.map(({ key, label }) => (
+          <React.Fragment key={key}>
+            {sections[key]() || (!loading && (
+              <View style={styles.sectionHeader}>
+                <Text style={{ color: colors.textSecondary }}>{label} · {key === 'artists' || key === 'recent' ? '听歌后在这里显示' : '暂无内容'}</Text>
+              </View>
+            ))}
+          </React.Fragment>
+        ))}
+
+        {loading && <ActivityIndicator style={{ marginVertical: 16 }} color={colors.primary} />}
+        {error && <TouchableOpacity style={styles.sectionHeader} onPress={fetchData}>
+          <Text style={{ color: colors.textSecondary }}>部分内容暂时无法加载，轻触重试</Text>
+        </TouchableOpacity>}
+
+        {discover && <View style={styles.navGrid}>
           {quickNavItems.map((item) => (
             <TouchableOpacity
               key={item.label}
@@ -464,7 +547,7 @@ export default function HomeScreen() {
               </View>
             </TouchableOpacity>
           ))}
-        </View>
+        </View>}
 
         {/* ═══ Banner Carousel ═══ */}
         {banners.length > 0 && (
@@ -501,82 +584,7 @@ export default function HomeScreen() {
           </View>
         )}
 
-        {/* ═══ Recommended Playlists (2-column grid) ═══ */}
-        {playlists.length > 0 && (
-          <View style={styles.section}>
-            <View style={styles.sectionHeader}>
-              <View style={styles.sectionTitleRow}>
-                <View style={[styles.sectionDot, { backgroundColor: colors.primary }]} />
-                <Text style={[styles.sectionTitle, { color: colors.text }]}>推荐歌单</Text>
-              </View>
-              <TouchableOpacity style={styles.moreBtn} onPress={() => navigation.navigate('PlaylistSquare')}>
-                <Text style={[styles.moreText, { color: colors.textSecondary }]}>更多</Text>
-                <MaterialCommunityIcons name="chevron-right" size={18} color={colors.textSecondary} />
-              </TouchableOpacity>
-            </View>
-            <View style={styles.playlistGrid}>
-              {playlists.map((item) => (
-                <TouchableOpacity
-                  key={item.id}
-                  style={styles.playlistCard}
-                  activeOpacity={0.7}
-                  onPress={() => navigation.navigate('PlaylistDetail', { id: item.id })}
-                >
-                  <View style={styles.playlistCoverWrapper}>
-                    <NetworkImage uri={item.picUrl} style={styles.playlistCover} />
-                    <LinearGradient
-                      colors={['transparent', 'rgba(0,0,0,0.5)']}
-                      style={styles.playlistCoverGradient}
-                    />
-                    <View style={styles.playCountBadge}>
-                      <MaterialCommunityIcons name="play" size={10} color="#ffffff" />
-                      <Text style={styles.playCountText}>{formatPlayCount(item.playCount)}</Text>
-                    </View>
-                    <View style={styles.playCircleOverlay}>
-                      <MaterialCommunityIcons name="play" size={20} color="#fff" />
-                    </View>
-                  </View>
-                  <Text style={[styles.playlistName, { color: colors.text }]} numberOfLines={2}>{item.name}</Text>
-                </TouchableOpacity>
-              ))}
-            </View>
-          </View>
-        )}
-
-        {/* ═══ Hot Artists (horizontal scroll) ═══ */}
-        {hotSingers.length > 0 && (
-          <View style={styles.section}>
-            <View style={styles.sectionHeader}>
-              <View style={styles.sectionTitleRow}>
-                <View style={[styles.sectionDot, { backgroundColor: '#22c55e' }]} />
-                <Text style={[styles.sectionTitle, { color: colors.text }]}>热门歌手</Text>
-              </View>
-              <TouchableOpacity style={styles.moreBtn} onPress={() => navigation.navigate('ArtistList')}>
-                <Text style={[styles.moreText, { color: colors.textSecondary }]}>更多</Text>
-                <MaterialCommunityIcons name="chevron-right" size={18} color={colors.textSecondary} />
-              </TouchableOpacity>
-            </View>
-            <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.artistScroll}>
-              {hotSingers.map((artist) => (
-                <TouchableOpacity
-                  key={artist.id}
-                  style={styles.artistCard}
-                  activeOpacity={0.7}
-                  onPress={() => navigation.navigate('ArtistDetail', { id: artist.id })}
-                >
-                  <View style={styles.artistAvatarWrap}>
-                    <NetworkImage uri={artist.picUrl} style={styles.artistAvatar} />
-                    <LinearGradient
-                      colors={['transparent', 'rgba(0,0,0,0.15)']}
-                      style={styles.artistAvatarGradient}
-                    />
-                  </View>
-                  <Text style={[styles.artistName, { color: colors.text }]} numberOfLines={1}>{artist.name}</Text>
-                </TouchableOpacity>
-              ))}
-            </ScrollView>
-          </View>
-        )}
+        {discover && sections.artists()}
 
         {/* ═══ New Albums (horizontal scroll) ═══ */}
         {newAlbums.length > 0 && (
@@ -613,49 +621,7 @@ export default function HomeScreen() {
           </View>
         )}
 
-        {/* ═══ Recommended New Songs (compact list) ═══ */}
-        {recommendSongs.length > 0 && (
-          <View style={styles.section}>
-            <View style={styles.sectionHeader}>
-              <View style={styles.sectionTitleRow}>
-                <View style={[styles.sectionDot, { backgroundColor: '#f59e0b' }]} />
-                <Text style={[styles.sectionTitle, { color: colors.text }]}>推荐新歌</Text>
-              </View>
-              <TouchableOpacity
-                style={styles.playAllBtn}
-                onPress={() => {
-                  if (recommendSongs.length > 0) {
-                    playAll(recommendSongs, 0);
-                    playSong(recommendSongs[0]);
-                  }
-                }}
-              >
-                <MaterialCommunityIcons name="play-circle" size={18} color={colors.primary} />
-                <Text style={[styles.playAllText, { color: colors.primary }]}>播放全部</Text>
-              </TouchableOpacity>
-            </View>
-            {recommendSongs.slice(0, 20).map((song, index) => (
-              <TouchableOpacity
-                key={String(song.id)}
-                style={[styles.songItem, { borderBottomColor: colors.divider }]}
-                activeOpacity={0.6}
-                onPress={() => handlePlaySong(song, index)}
-              >
-                <Text style={[styles.songIndex, { color: index < 3 ? colors.primary : colors.textTertiary }]}>
-                  {String(index + 1).padStart(2, '0')}
-                </Text>
-                <NetworkImage uri={song.picUrl || song.al?.picUrl} style={styles.songCover} />
-                <View style={styles.songInfo}>
-                  <Text style={[styles.songName, { color: colors.text }]} numberOfLines={1}>{song.name}</Text>
-                  <Text style={[styles.songArtist, { color: colors.textSecondary }]} numberOfLines={1}>
-                    {song.ar?.map((a: any) => a.name).join(' / ') || song.song?.artists?.map((a: any) => a.name).join(' / ') || song.artists?.map((a: any) => a.name).join(' / ') || '未知歌手'}
-                  </Text>
-                </View>
-                <MaterialCommunityIcons name="play-circle-outline" size={26} color={colors.textTertiary} />
-              </TouchableOpacity>
-            ))}
-          </View>
-        )}
+        {discover && sections.songs()}
       </ScrollView>
     </View>
   );
@@ -721,7 +687,25 @@ function createStyles(colors: ReturnType<typeof useAppTheme>['colors']) {
       backgroundColor: colors.surfaceVariant,
     },
 
-    // ═══ Quick Nav — Cover Image Cards (3x2) ═══
+    featuredCard: {
+      marginHorizontal: Spacing.lg, marginTop: 16, height: 194, padding: 20,
+      overflow: 'hidden', borderRadius: 24, backgroundColor: colors.primary,
+    },
+    today: { color: '#fff', fontSize: 13, fontWeight: '700', alignSelf: 'flex-start',
+      paddingHorizontal: 10, paddingVertical: 5, borderRadius: 14, backgroundColor: '#15151545' },
+    featureTitle: { fontWeight: '800', fontSize: 29, color: '#fff' },
+    featureSubtitle: { color: '#ffffffd9', fontSize: 13, marginTop: 5, marginRight: 60 },
+    featurePlay: { position: 'absolute', right: 20, bottom: 20, width: 50, height: 50, borderRadius: 25,
+      backgroundColor: '#fff', alignItems: 'center', justifyContent: 'center' },
+    shortcuts: { flexDirection: 'row', gap: 12, marginHorizontal: Spacing.lg, marginTop: 12, marginBottom: 24 },
+    shortcut: { flex: 1, flexDirection: 'row', alignItems: 'center', justifyContent: 'center',
+      minHeight: 50, gap: 8, borderRadius: 16, backgroundColor: colors.surfaceVariant },
+    shortcutLabel: { fontWeight: '600', fontSize: 14, color: colors.text },
+    recentRow: { paddingHorizontal: Spacing.lg, gap: 14 },
+    recentArt: { width: 106, height: 106, backgroundColor: colors.surfaceVariant, borderRadius: 16 },
+    recentName: { marginTop: 7, color: colors.text, fontSize: 13, fontWeight: '600' },
+
+    // 发现页快捷入口
     navGrid: {
       flexDirection: 'row',
       flexWrap: 'wrap',

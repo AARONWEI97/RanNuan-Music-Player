@@ -1,3 +1,4 @@
+import { useTrackMenu } from '../music/useTrackMenu';
 import React, { useCallback, useMemo } from 'react';
 import {
   Dimensions,
@@ -18,7 +19,7 @@ import { useAppTheme } from '../../theme/ThemeContext';
 import { Spacing, BorderRadius } from '../../theme/spacing';
 import { Typography } from '../../theme/typography';
 import { PLAY_MODE_SEQUENTIAL, PLAY_MODE_LOOP, PLAY_MODE_SHUFFLE } from '../../constants/config';
-import { usePlayer } from '../../hooks/usePlayer';
+import { usePlayer, removeQueuedSong } from '../../hooks/usePlayer';
 import type { SongResult } from '../../types';
 
 const { height: SCREEN_HEIGHT } = Dimensions.get('window');
@@ -46,7 +47,6 @@ export default function PlaylistDrawer() {
   const playListIndex = usePlaylistStore((s) => s.playListIndex);
   const playMode = usePlaylistStore((s) => s.playMode);
   const togglePlayMode = usePlaylistStore((s) => s.togglePlayMode);
-  const removeFromPlayList = usePlaylistStore((s) => s.removeFromPlayList);
   const clearPlayAll = usePlaylistStore((s) => s.clearPlayAll);
   const setPlayListIndex = usePlaylistStore((s) => s.setPlayListIndex);
   const playMusic = usePlayerStore((s) => s.playMusic);
@@ -54,13 +54,16 @@ export default function PlaylistDrawer() {
 
   // 修复：歌曲点击时真正播放音频（之前只更新 store 不播放）
   const handleSongPress = useCallback(
-    (song: SongResult, index: number) => {
+    (song: SongResult) => {
+      const index = usePlaylistStore.getState().playList.findIndex(item => String(item.id) === String(song.id));
+      if (index < 0) return;
       setPlayListIndex(index);
       playSong(song);
     },
     [setPlayListIndex, playSong]
   );
 
+  const { open, overlays } = useTrackMenu({ onPlay: handleSongPress, onRemoveFromQueue: removeQueuedSong });
   const handleClose = useCallback(() => {
     setShowPlaylistDrawer(false);
   }, [setShowPlaylistDrawer]);
@@ -80,7 +83,7 @@ export default function PlaylistDrawer() {
       return (
         <TouchableOpacity
           style={[styles.songItem, isActive && styles.songItemActive]}
-          onPress={() => handleSongPress(item, index)}
+          onPress={() => handleSongPress(item)}
           activeOpacity={0.7}
         >
           <View style={styles.songInfo}>
@@ -91,9 +94,15 @@ export default function PlaylistDrawer() {
               {artistNames}
             </Text>
           </View>
+          <TouchableOpacity accessibilityLabel="更多操作" style={styles.removeButton} onPress={() => {
+            handleClose();
+            open(item, index);
+          }}>
+            <MaterialCommunityIcons name="dots-horizontal" size={23} color={colors.textTertiary} />
+          </TouchableOpacity>
           <TouchableOpacity
             style={styles.removeButton}
-            onPress={() => removeFromPlayList(item.id)}
+            onPress={() => removeQueuedSong(item.id)}
             hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
           >
             <MaterialCommunityIcons name="close" size={18} color={colors.textTertiary} />
@@ -101,10 +110,12 @@ export default function PlaylistDrawer() {
         </TouchableOpacity>
       );
     },
-    [playMusic, handleSongPress, removeFromPlayList, colors]
+    [playMusic, handleSongPress, colors, styles, handleClose, open]
   );
 
   return (
+    <>
+    {overlays}
     <Modal
       visible={showPlaylistDrawer}
       transparent
@@ -161,6 +172,7 @@ export default function PlaylistDrawer() {
       </View>
     </Pressable>
     </Modal>
+    </>
   );
 }
 

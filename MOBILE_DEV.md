@@ -1460,7 +1460,7 @@ gradlew.bat :app:assembleRelease
 
 产物：`android/app/build/outputs/apk/release/app-release.apk`。
 
-包名 `com.rannuanmusic.player`。`versionName` 跟 `package.json`（当前 1.1.0）。`versionCode` 在 `app.config.ts` 和 `android/app/build.gradle` 里都是 `1`。同一把证书覆盖安装时，要让系统认成升级，先把 `versionCode` 加 1。
+包名 `com.rannuanmusic.player`。`versionName` 跟 `package.json`（当前 1.2.0）。`versionCode` 在 `app.config.ts` 和 `android/app/build.gradle` 里都是 `2`。同一把证书覆盖安装时，要让系统认成升级，先把 `versionCode` 加 1。
 
 #### 明文 HTTP
 

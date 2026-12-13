@@ -9,6 +9,7 @@ interface PlayerState {
   isLoading: boolean;
   playMusic: SongResult | null;
   playMusicUrl: string;
+  activeSource: string | null;
   volume: number;
   isMuted: boolean;
   playbackRate: number;
@@ -36,6 +37,7 @@ export const usePlayerStore = create<PlayerState & PlayerActions>()(
       isLoading: false,
       playMusic: null,
       playMusicUrl: '',
+      activeSource: null,
       volume: 1,
       isMuted: false,
       playbackRate: 1,
@@ -76,6 +78,8 @@ export const usePlayerStore = create<PlayerState & PlayerActions>()(
               al: state.playMusic.al,
               dt: state.playMusic.dt,
               duration: state.playMusic.duration,
+              localUri: state.playMusic.localUri,
+              localModified: state.playMusic.localModified,
               source: state.playMusic.source,
             }
           : null,

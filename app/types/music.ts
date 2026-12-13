@@ -27,6 +27,7 @@ export interface IWordData {
 export interface ILyricText {
   text: string;
   trText: string;
+  romanized?: string;
   words?: IWordData[];
   hasWordByWord?: boolean;
   startTime?: number;
@@ -55,6 +56,10 @@ export interface SongResult {
   al: Album;
   album?: Album;
   count: number;
+  localUri?: string;
+  localModified?: number;
+  mv?: number;
+  mvid?: number;
   playMusicUrl?: string;
   playLoading?: boolean;
   lyric?: ILyric;

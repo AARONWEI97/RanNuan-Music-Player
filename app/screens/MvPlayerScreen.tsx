@@ -10,7 +10,7 @@ import {
 import { useNavigation, useRoute } from '@react-navigation/native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Video, ResizeMode, type AVPlaybackStatus } from 'expo-av';
-import TrackPlayer from 'react-native-track-player';
+import TrackPlayer, { State } from 'react-native-track-player';
 import { MaterialCommunityIcons } from '@expo/vector-icons';
 import { LinearGradient } from 'expo-linear-gradient';
 
@@ -38,7 +38,6 @@ export default function MvPlayerScreen() {
   const [mvDetail, setMvDetail] = useState<any>(null);
   const [, setIsPlaying] = useState(true);
   const [showControls, setShowControls] = useState(true);
-  const hideTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const fadeAnim = useRef(new Animated.Value(1)).current;
 
@@ -51,12 +50,25 @@ export default function MvPlayerScreen() {
     setShowControls(!showControls);
   }, [showControls, fadeAnim]);
 
-  // Pause TrackPlayer when entering MV page to avoid audio overlap
+  // 只恢复进入 MV 前正在播放、且仍由本页暂停的同一首歌。
   useEffect(() => {
-    TrackPlayer.pause().catch(() => {});
+    let leaving = false;
+    const paused = (async () => {
+      const [track, playing] = await Promise.all([TrackPlayer.getActiveTrack(), TrackPlayer.getPlayWhenReady()]);
+      if (!track || !playing || leaving) return;
+      await TrackPlayer.pause();
+      return track;
+    })().catch(() => undefined);
     return () => {
-      // Resume TrackPlayer on leave so user can continue listening
-      TrackPlayer.pause().catch(() => {});
+      leaving = true;
+      paused.then(async (previous) => {
+        if (!previous) return;
+        const active = await TrackPlayer.getActiveTrack();
+        if (active?.id === previous.id && active?.url === previous.url &&
+            (await TrackPlayer.getPlaybackState()).state === State.Paused) {
+          await TrackPlayer.play();
+        }
+      }).catch(() => {});
     };
   }, []);
 

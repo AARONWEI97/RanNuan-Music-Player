@@ -1,3 +1,4 @@
+import { useTrackMenu } from '../components/music/useTrackMenu';
 import React, { useCallback, useMemo } from 'react';
 import {
   Alert,
@@ -11,6 +12,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { MaterialCommunityIcons } from '@expo/vector-icons';
 
 import { useDownload } from '../hooks/useDownload';
+import { usePlaylist } from '../hooks/usePlaylist';
 import { usePlayer } from '../hooks/usePlayer';
 import { useAppTheme } from '../theme/ThemeContext';
 import { Spacing, BorderRadius } from '../theme/spacing';
@@ -65,6 +67,7 @@ export default function DownloadScreen() {
   const insets = useSafeAreaInsets();
   const { completedList, tasks, remove, clearAll } = useDownload();
   const { playSong } = usePlayer();
+  const { playAll } = usePlaylist();
 
   const allItems = useMemo(() => {
     const completedIds = new Set(completedList.map((c) => String(c.song.id)));
@@ -75,15 +78,22 @@ export default function DownloadScreen() {
   const handlePlay = useCallback(
     (task: DownloadTask) => {
       if (task.status === 'completed' && task.localUri) {
-        playSong({
-          ...task.song,
-          playMusicUrl: task.localUri,
-        });
+        const songs = completedList.filter(item => item.localUri).map(item => item.song);
+        const index = songs.findIndex(song => song.id === task.song.id);
+        if (index < 0) return;
+        playAll(songs, index);
+        playSong(songs[index]);
       }
     },
-    [playSong]
+    [playSong, playAll, completedList]
   );
 
+  const { open, overlays } = useTrackMenu({
+    onPlay: song => {
+      const task = completedList.find(t => t.song.id === song.id);
+      if (task) handlePlay(task);
+    },
+  });
   const handleDelete = useCallback(
     (task: DownloadTask) => {
       Alert.alert('删除下载', `确定要删除"${task.song.name}"吗？`, [
@@ -143,6 +153,10 @@ export default function DownloadScreen() {
               </View>
             )}
           </View>
+          {item.status === 'completed' && <TouchableOpacity accessibilityLabel="更多操作" style={styles.deleteButton}
+            onPress={() => open(item.song, 0)}>
+            <MaterialCommunityIcons name="dots-horizontal" size={23} color={colors.textTertiary} />
+          </TouchableOpacity>}
           <TouchableOpacity
             style={styles.deleteButton}
             onPress={() => handleDelete(item)}
@@ -153,7 +167,7 @@ export default function DownloadScreen() {
         </TouchableOpacity>
       );
     },
-    [handlePlay, handleDelete, colors]
+    [handlePlay, handleDelete, colors, styles, open]
   );
 
   const keyExtractor = useCallback((item: DownloadTask) => String(item.song.id), []);
@@ -170,7 +184,7 @@ export default function DownloadScreen() {
         </TouchableOpacity>
       </View>
     );
-  }, [completedList.length, handleClearAll, colors]);
+  }, [completedList.length, handleClearAll, colors, styles]);
 
   if (allItems.length === 0) {
     return (
@@ -188,6 +202,7 @@ export default function DownloadScreen() {
       <View style={styles.titleBar}>
         <Text style={[styles.title, { color: colors.text }]}>下载管理</Text>
       </View>
+      {overlays}
       {ListHeader}
       <FlatList
         data={allItems}

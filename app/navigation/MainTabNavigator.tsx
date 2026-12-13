@@ -31,6 +31,8 @@ import PlaylistSquareScreen from '../screens/PlaylistSquareScreen';
 import DailyRecommendScreen from '../screens/DailyRecommendScreen';
 import FollowListScreen from '../screens/FollowListScreen';
 import EditProfileScreen from '../screens/EditProfileScreen';
+import PlaylistDrawer from '../components/player/PlaylistDrawer';
+import CommentScreen from '../screens/CommentScreen';
 import CommentHistoryScreen from '../screens/CommentHistoryScreen';
 import SimilarScreen from '../screens/SimilarScreen';
 import MiniPlayer from '../components/player/MiniPlayer';
@@ -52,7 +54,7 @@ const DEFAULT_ICONS: Record<string, string> = {
   Home: 'home-variant',
   Search: 'magnify',
   User: 'account-circle-outline',
-  Settings: 'cog-outline',
+  Discover: 'compass-outline',
 };
 
 function useTabLabels() {
@@ -61,7 +63,7 @@ function useTabLabels() {
     Home: t('tab.home'),
     Search: t('tab.search'),
     User: t('tab.user'),
-    Settings: t('tab.settings'),
+    Discover: t('tab.discover'),
   };
 }
 
@@ -70,7 +72,7 @@ const DOG_TAB_ICONS: Record<string, any> = {
   Home: require('../../assets/dog-theme/tab_home.png'),
   Search: require('../../assets/dog-theme/tab_search.png'),
   User: require('../../assets/dog-theme/tab_user.png'),
-  Settings: require('../../assets/dog-theme/tab_settings.png'),
+  Discover: require('../../assets/dog-theme/tab_settings.png'),
 };
 
 // ─── Custom Tab Bar ──────────────────────────────────────────────────
@@ -148,7 +150,7 @@ function CustomTabBar({ state, descriptors, navigation }: BottomTabBarProps) {
         useNativeDriver: false,
       }).start();
     });
-  }, [state.index, tabWidth]);
+  }, [state.index, tabWidth, dotAnims, glowX, labelColorAnims, pillX, scaleAnims]);
 
   return (
     <View
@@ -315,9 +317,9 @@ function MainTabs() {
         }}
       >
         <Tab.Screen name="Home" component={HomeScreen} options={{ tabBarLabel: t('tab.home') }} />
+        <Tab.Screen name="Discover" component={HomeScreen} options={{ tabBarLabel: t('tab.discover') }} />
         <Tab.Screen name="Search" component={SearchScreen} options={{ tabBarLabel: t('tab.search') }} />
         <Tab.Screen name="User" component={UserScreen} options={{ tabBarLabel: t('tab.user') }} />
-        <Tab.Screen name="Settings" component={SettingsScreen} options={{ tabBarLabel: t('tab.settings') }} />
       </Tab.Navigator>
     </View>
   );
@@ -329,9 +331,9 @@ function GlobalMiniPlayer({ currentRouteName }: { currentRouteName: string }) {
   const insets = useSafeAreaInsets();
 
   if (!playMusic) return null;
-  if (currentRouteName === 'Player') return null;
+  if (currentRouteName === 'Player' || currentRouteName === 'MvPlayer') return null;
 
-  const isTabRoute = ['Home', 'Search', 'User', 'Settings'].includes(currentRouteName);
+  const isTabRoute = ['Home', 'Discover', 'Search', 'User'].includes(currentRouteName);
   const bottomPadding = Math.max(insets.bottom, 4);
   const tabBarHeight = TAB_BAR_CONTENT_HEIGHT + bottomPadding;
   const bottomOffset = isTabRoute ? tabBarHeight : bottomPadding;
@@ -382,7 +384,7 @@ export default function AppNavigator() {
       const currentRoute = getDeepRouteName(state);
 
       // 如果在 Tab 根页面，退出 App
-      const tabRoutes = ['Home', 'Search', 'User', 'Settings'];
+      const tabRoutes = ['Home', 'Discover', 'Search', 'User'];
       if (tabRoutes.includes(currentRoute)) {
         BackHandler.exitApp();
         return true;
@@ -397,7 +399,7 @@ export default function AppNavigator() {
   }, []);
 
   return (
-    <NavigationContainer ref={navRef} onStateChange={handleStateChange}>
+    <NavigationContainer ref={navRef} onReady={handleStateChange} onStateChange={handleStateChange}>
       <View style={styles.rootContainer}>
         <Stack.Navigator screenOptions={stackScreenOptions}>
           <Stack.Screen name="MainTabs" component={MainTabs} options={{ animation: 'none' }} />
@@ -410,6 +412,7 @@ export default function AppNavigator() {
               gestureEnabled: true,
             }}
           />
+          <Stack.Screen name="Settings" component={SettingsScreen} />
           <Stack.Screen name="PlaylistDetail" component={PlaylistDetailScreen as any} options={{ headerShown: false }} />
           <Stack.Screen name="ArtistDetail" component={ArtistDetailScreen as any} options={{ headerShown: false }} />
           <Stack.Screen name="AlbumDetail" component={AlbumDetailScreen as any} options={{ headerShown: false }} />
@@ -428,10 +431,12 @@ export default function AppNavigator() {
           <Stack.Screen name="DailyRecommend" component={DailyRecommendScreen as any} options={{ headerShown: false }} />
           <Stack.Screen name="FollowList" component={FollowListScreen as any} options={{ headerShown: false }} />
           <Stack.Screen name="EditProfile" component={EditProfileScreen as any} options={{ headerShown: false }} />
+          <Stack.Screen name="Comment" component={CommentScreen} options={{ headerShown: false }} />
           <Stack.Screen name="CommentHistory" component={CommentHistoryScreen as any} options={{ headerShown: false }} />
           <Stack.Screen name="Similar" component={SimilarScreen as any} options={{ headerShown: false }} />
         </Stack.Navigator>
         <GlobalMiniPlayer currentRouteName={currentRouteName} />
+        <PlaylistDrawer />
       </View>
     </NavigationContainer>
   );

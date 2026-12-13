@@ -3,6 +3,7 @@ import type { NativeStackScreenProps } from '@react-navigation/native-stack';
 export type RootStackParamList = {
   MainTabs: undefined;
   Home: undefined;
+  Discover: { newSongsAt?: number } | undefined;
   Search: undefined;
   Player: undefined;
   Playlist: { id: number; name?: string };
@@ -38,6 +39,8 @@ export type RootStackScreenProps<T extends keyof RootStackParamList> =
 
 declare global {
   namespace ReactNavigation {
+    // React Navigation reads this interface through declaration merging.
+    // eslint-disable-next-line @typescript-eslint/no-empty-object-type
     interface RootParamList extends RootStackParamList {}
   }
 }

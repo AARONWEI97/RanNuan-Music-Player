@@ -1,3 +1,4 @@
+import { useTrackMenu } from '../components/music/useTrackMenu';
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   ActivityIndicator, Dimensions, FlatList, StyleSheet, Text, TouchableOpacity, View,
@@ -76,9 +77,10 @@ export default function SimilarScreen() {
   const handleSongPress = useCallback((song: SongResult, idx: number) => {
     const songs = data.map(mapToSongResult);
     playAll(songs, idx);
-    playSong(songs[0]);
+    playSong(song);
   }, [data, playAll, playSong]);
 
+  const menu = useTrackMenu({ onPlay: handleSongPress });
   const renderSongItem = ({ item, index }: { item: any; index: number }) => {
     const song = mapToSongResult(item);
     return (
@@ -90,7 +92,9 @@ export default function SimilarScreen() {
             {item.artists?.[0]?.name || item.ar?.[0]?.name || '未知歌手'}
           </Text>
         </View>
-        <MaterialCommunityIcons name="chevron-right" size={20} color={colors.textTertiary} />
+        <TouchableOpacity accessibilityLabel="更多操作" hitSlop={10} onPress={() => menu.open(song, index)}>
+          <MaterialCommunityIcons name="dots-horizontal" size={23} color={colors.textTertiary} />
+        </TouchableOpacity>
       </TouchableOpacity>
     );
   };
@@ -154,6 +158,7 @@ export default function SimilarScreen() {
         <Text style={[styles.title, { color: colors.text }]}>{meta.title}</Text>
         <View style={{ width: 40 }} />
       </View>
+      {menu.overlays}
       {data.length === 0 ? (
         <View style={styles.empty}>
           <MaterialCommunityIcons name="shape-outline" size={48} color={colors.textTertiary} />
@@ -186,6 +191,7 @@ function mapToSongResult(item: any): SongResult {
   return {
     id: item.id,
     name: item.name || '未知',
+    mv: item.mv || item.mvid,
     ar: (item.artists || item.ar || []).map((a: any) => ({ id: a.id, name: a.name })),
     al: item.album || item.al || { id: 0, name: '', picUrl: '' },
     dt: item.duration || item.dt || 0,

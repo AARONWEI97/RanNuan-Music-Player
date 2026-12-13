@@ -15,11 +15,15 @@
 
 ---
 
+## v1.2.0 · 2026-12-13
+
+首页聚焦每日推荐、私人 FM、继续收听、推荐歌单和常听歌手。点「探索新歌」直达发现页的「推荐新歌」。本版同时更新播放器、歌词、三点菜单、本地封面和 Android 息屏切歌。详见[版本记录](./docs/v2/CHANGELOG.md)。
+
 ## 📱 功能特性
 
 ### 🎧 核心播放
 - **在线播放** - 网易云音乐全曲库在线播放
-- **多音源解析** - 灰色歌曲自动解锁（7 层策略引擎：bodian → qq → migu → kugou → kuwo → pyncmd → GDMusic → LxMusic）
+- **多音源解析** - 自动在线播放优先网易云，其次波点。可从队列右边的音源按钮按歌曲保存偏好或恢复自动
 - **后台播放** - 锁屏播放、通知栏/灵动岛控制、耳机按键切歌
 - **播放模式** - 顺序播放、单曲循环、随机播放
 - **Picture Disc 黑胶** - 封面满幅唱片旋转 + 动态取色渐变背景
@@ -28,8 +32,8 @@
 
 ### 📝 歌词系统
 - **逐字歌词** - YRC 逐字歌词动画
-- **翻译歌词** - 双语歌词显示
-- **点击跳转** - 点击歌词行跳转播放位置
+- **翻译歌词** - 在歌词页用「译」和「音」切换翻译与音译，逐字缺行时从普通歌词补齐
+- **滑动选句** - 滑动歌词后点所选行右侧的播放键，从该句开始播放。轻点歌词或留白、下滑顶部提示区都能返回封面
 - **自动滚动** - 歌词跟随播放进度滚动
 
 ### 💬 评论社交
@@ -62,7 +66,7 @@
 - **播放历史** - 全部播放记录
 - **听歌热力图** - GitHub 风格日历热力 + 播放统计卡片
 - **MV 播放** - 全屏 MV 播放 + 自动暂停音乐防重叠
-- **本地音乐** - 扫描设备本地音乐文件
+- **本地音乐** - 在「我的 → 本地音乐」扫描系统媒体库，Android 也可手动选择存放音频的文件夹
 
 ### 🎨 用户体验
 - **5 种主题** - 暗色/亮色 + 狗狗主题（light/dark）+ 多种模式
@@ -122,7 +126,19 @@ npm run web
 
 > ⚠️ 项目已迁移至 Development Build，使用 `npm start`（即 `expo start --dev-client --clear`）
 
+### 本地音乐与 Android 权限
+
+Android 13 及以上的安装包必须声明 `android.permission.READ_MEDIA_AUDIO`。首次进入本地音乐时允许访问音乐与音频。系统媒体库尚未收录歌曲时，可以直接选择含有音频文件的目录，当前只读取这一层。应用内下载请到「下载管理」查看。
+
+Android 会在显示列表和播放时读取音频的标题、歌手、专辑及内嵌封面。没有内嵌图片时尝试系统缩略图，均不可用则保留默认图。
+
+`npm install` 的 postinstall 会执行 `node scripts/patch-rntp.js`，把 `scripts/android/` 的按键处理与本地音频读取代码加入 Android 播放服务和模块。手动修改 Kotlin 片段后需再次执行脚本并重建 APK。
+
+原生目录由本机生成。已有 `android/` 时，修改 `app.config.ts` 后用 `npx expo prebuild --platform android --no-install` 同步配置并检查原生改动，重新构建、安装同签名的 APK。只重启 Metro 无法为旧包增加权限。可用 Android SDK 的 `aapt dump permissions <APK路径>` 检查安装包是否含有 `READ_MEDIA_AUDIO`。
+
 ### 构建正式 APK
+
+本机 v1.2.0 的已签名安装包位于 `android/app/release/v1.2.0/RanNuan-Music-v1.2.0-arm64.apk`。包名与原签名保持不变，Android 构建号为 2。请保留旧证书用于后续覆盖升级。
 
 给手机安装、不连电脑就能打开的是 **release** 包。Android Studio 绿色三角 Run、`npx expo run:android` 装的是调试包，里面没有 `index.android.bundle`。不连 Metro 会红屏：`Unable to load script`。
 
@@ -230,7 +246,7 @@ EAS 云端构建仍保留在 `eas.json`，当前本机打包不走 EAS。
 ### 音源解析策略链
 
 ```
-播放请求 → UnblockApiMatch (bodian→qq→migu→kugou→kuwo→pyncmd→auto)
+自动在线请求 → 网易云 → UnblockApiMatch (bodian→qq→migu→kugou→kuwo→pyncmd→auto)
          → GDMusic (netease→joox→tidal)
          → LxMusic
          → UnblockMusicService
@@ -242,6 +258,8 @@ EAS 云端构建仍保留在 `eas.json`，当前本机打包不走 EAS。
 ---
 
 ## 📖 开发文档
+
+2.0 开发中，参见 [执行计划](./docs/v2/MASTER_PLAN.md)、[变更记录](./docs/v2/CHANGELOG.md) 和 [真机验收清单](./docs/v2/TEST_PLAN.md)。
 
 详细的技术文档、Phase 规划、API 对照表请查看 **[MOBILE_DEV.md](./MOBILE_DEV.md)**
 

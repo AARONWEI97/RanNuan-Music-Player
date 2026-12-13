@@ -1,5 +1,5 @@
 import { Platform } from 'react-native';
-import AsyncStorage from '@react-native-async-storage/async-storage';
+import { bumpPlayGen, readPlayGen } from './playGen';
 import TrackPlayer, {
   Event,
   Capability,
@@ -30,13 +30,8 @@ if (!_g.__TP_IS_SETUP) _g.__TP_IS_SETUP = false;
 // ==================== 回调注册 ====================
 let onPlaybackEndCallback: (() => void) | null = null;
 let onProgressUpdateCallback: ((update: ProgressUpdate) => void) | null = null;
-let onReloadAndPlayCallback: (() => Promise<void>) | null = null;
+let onReloadAndPlayCallback: ((onError?: boolean) => Promise<void>) | null = null;
 let onActiveTrackChangedCallback: ((event: ActiveTrackChangedEvent) => void) | null = null;
-// ★ RemotePrevious 回调：通知 JS 层处理上一首（队列中没有 previous track）
-let onRemotePrevCallback: (() => void) | null = null;
-// ★ ManualNext 回调：skipToNext 无可用 queue next 时的 JS fallback
-let onManualNextCallback: (() => void) | null = null;
-
 let playGeneration = 0;
 let lastActiveTrackId: string | null = null;
 let setupPromise: Promise<void> | null = null;
@@ -54,7 +49,7 @@ export function setOnProgressUpdate(callback: ((update: ProgressUpdate) => void)
   onProgressUpdateCallback = callback;
 }
 
-export function setOnReloadAndPlay(callback: (() => Promise<void>) | null) {
+export function setOnReloadAndPlay(callback: ((onError?: boolean) => Promise<void>) | null) {
   console.log('[TP] setOnReloadAndPlay:', callback ? '设置回调' : '清除回调');
   onReloadAndPlayCallback = callback;
 }
@@ -62,16 +57,6 @@ export function setOnReloadAndPlay(callback: (() => Promise<void>) | null) {
 export function setOnActiveTrackChanged(callback: ((event: ActiveTrackChangedEvent) => void) | null) {
   console.log('[TP] setOnActiveTrackChanged:', callback ? '设置回调' : '清除回调');
   onActiveTrackChangedCallback = callback;
-}
-
-export function setOnRemotePrev(callback: (() => void) | null) {
-  console.log('[TP] setOnRemotePrev:', callback ? '设置回调' : '清除回调');
-  onRemotePrevCallback = callback;
-}
-
-export function setOnManualNext(callback: (() => void) | null) {
-  console.log('[TP] setOnManualNext:', callback ? '设置回调' : '清除回调');
-  onManualNextCallback = callback;
 }
 
 // ==================== 播放结束检测（简化版，仅作 fallback）====================
@@ -158,7 +143,9 @@ function registerEventListeners() {
   // ★★★ 新架构核心事件：原生队列自动切歌后触发 ★★★
   // 当原生层自动播放队列中的下一首时，此事件触发
   // JS 层只需同步 zustand 状态 + 预加载下下首
+  let changeId = 0;
   TrackPlayer.addEventListener(Event.PlaybackActiveTrackChanged, async ({ track, index }) => {
+    const change = ++changeId;
     console.log(`[TP] ActiveTrackChanged: index=${index}, track=${track ? track.title : 'null'}`);
 
     if (!track || index === undefined || index < 0) {
@@ -166,12 +153,20 @@ function registerEventListeners() {
       return;
     }
 
+    // 恢复运行时可能收到几条过时的切歌通知，只同步原生当前项。
+    const currentIndex = await TrackPlayer.getActiveTrackIndex().catch(() => undefined);
+    if (change !== changeId || currentIndex !== index) return;
+    const active = await TrackPlayer.getActiveTrack().catch(() => undefined);
+    if (change !== changeId || String(active?.id) !== String(track.id)) return;
+
     // ★ 去重：同一首歌的 ActiveTrackChanged 可能触发多次（reset+add+play 流程）
     if (track.id === lastActiveTrackId) {
       console.log(`[TP] ActiveTrackChanged 去重: "${track.title}" 已处理，跳过`);
       return;
     }
     lastActiveTrackId = track.id;
+    lastKnownPosition = 0;
+    lastKnownDuration = track.duration || 0;
 
     // ★ 不在 ActiveTrackChanged 里异步清理队列 — 避免竞态风险
     // addNextToQueue 在添加前会基于 getActiveTrack() 位置自行管理
@@ -193,84 +188,15 @@ function registerEventListeners() {
     lastPlaybackErrorTime = now;
     if (onReloadAndPlayCallback) {
       console.log('[TP] PlaybackError → 触发 onReloadAndPlay 恢复');
-      setTimeout(() => onReloadAndPlayCallback?.(), 500);
+      const failedGeneration = playGeneration;
+      setTimeout(async () => {
+        const state = await TrackPlayer.getPlaybackState().catch(() => null);
+        if (failedGeneration === playGeneration && state?.state === State.Error) await onReloadAndPlayCallback?.(true);
+      }, 500);
     }
   });
 
-  // ========== RemotePlay ==========
-  TrackPlayer.addEventListener(Event.RemotePlay, async () => {
-    console.log('[TP-Remote] RemotePlay');
-    try {
-      await TrackPlayer.play();
-    } catch (e) {
-      console.error('[TP-Remote] RemotePlay 错误:', e);
-    }
-  });
-
-  // ========== RemotePause ==========
-  TrackPlayer.addEventListener(Event.RemotePause, async () => {
-    console.log('[TP-Remote] RemotePause');
-    try {
-      await TrackPlayer.pause();
-    } catch (e) {
-      console.error('[TP-Remote] RemotePause 错误:', e);
-    }
-  });
-
-  // ========== RemoteNext ==========
-  // ★ skipToNext 在队列中有下一首时零延迟生效
-  // ★ 如果队列只剩当前 track（如 prev 后预加载未完成），fallback 到 JS 层手动切歌
-  TrackPlayer.addEventListener(Event.RemoteNext, async () => {
-    console.log('[TP-Remote] RemoteNext');
-    try {
-      const queue = await TrackPlayer.getQueue();
-      const activeTrack = await TrackPlayer.getActiveTrack();
-      const activeIdx = activeTrack ? queue.findIndex((t: Track) => t.id === activeTrack.id) : -1;
-
-      if (activeIdx >= 0 && activeIdx < queue.length - 1) {
-        // 队列有下一首，直接 skip
-        await TrackPlayer.skipToNext();
-      } else {
-        // 队列无下一首（如 prev 后预加载未完成），交给 JS 处理
-        console.log('[TP-Remote] 队列无下一首，触发 JS fallback');
-        onManualNextCallback?.();
-      }
-    } catch (e) {
-      console.error('[TP-Remote] RemoteNext 错误:', e);
-      // 异常时也尝试 JS fallback
-      onManualNextCallback?.();
-    }
-  });
-
-  // ========== RemotePrevious ==========
-  // ★ 队列中没有上一首（队列结构是 [current, next]），skipToPrevious 不适用
-  // 直接通知 JS 层处理上一首逻辑
-  TrackPlayer.addEventListener(Event.RemotePrevious, async () => {
-    console.log('[TP-Remote] RemotePrevious → 通知 JS 层处理');
-    onRemotePrevCallback?.();
-  });
-
-  // ========== RemoteSeek ==========
-  TrackPlayer.addEventListener(Event.RemoteSeek, ({ position }) => {
-    TrackPlayer.seekTo(position);
-  });
-
-  // ========== RemoteStop ==========
-  TrackPlayer.addEventListener(Event.RemoteStop, () => {
-    TrackPlayer.reset();
-  });
-
-  // ========== RemoteDuck ==========
-  TrackPlayer.addEventListener(Event.RemoteDuck, async ({ paused }) => {
-    if (paused) {
-      await TrackPlayer.pause();
-    } else {
-      await TrackPlayer.play();
-    }
-  });
-
-  // ★ 不再需要 endPolling — 原生队列自动处理切歌
-  // PlaybackState.Ended 只在队列无下一首时触发（fallback）
+  // 系统媒体按键统一在 PlaybackService 注册，避免同一按键触发两次。
 }
 
 // ==================== 播放器生命周期 ====================
@@ -361,12 +287,30 @@ export function songToTrack(song: SongResult, url: string): Track {
   };
 }
 
+function waitForSource(): Promise<boolean> {
+  return new Promise((resolve) => {
+    const finish = (ok: boolean) => {
+      clearTimeout(timer);
+      subscription.remove();
+      resolve(ok);
+    };
+    const check = ({ state }: { state: State }) => {
+      if (state === State.Playing || state === State.Ready || state === State.Paused) finish(true);
+      else if (state === State.Error || state === State.Stopped || state === State.Ended) finish(false);
+    };
+    const timer = setTimeout(() => finish(false), 12000);
+    const subscription = TrackPlayer.addEventListener(Event.PlaybackState, check);
+    TrackPlayer.getPlaybackState().then(check, () => finish(false));
+  });
+}
+
 /**
  * ★★★ 新架构核心：playSong 使用 reset()+add()+play() 替代 load() ★★★
  * reset() 清空队列 → add() 加入当前歌曲 → play() 开始播放
  * 这样原生队列里有当前歌曲，后续 addNextToQueue 可以追加下一首
  */
-export async function playSong(song: SongResult, url: string): Promise<void> {
+export async function playSong(song: SongResult, url: string, rnSource = 'unknown',
+  position = 0, shouldPlay = true, verifySource = false): Promise<boolean> {
   const thisGeneration = ++playGeneration;
   console.log(`[TP] playSong: "${song.name}" (gen=${thisGeneration})`);
 
@@ -375,22 +319,23 @@ export async function playSong(song: SongResult, url: string): Promise<void> {
   // ★ 清除去重标志，允许新歌触发 ActiveTrackChanged
   lastActiveTrackId = null;
   // 让进行中的预加载发现队列已经被换掉，不要把旧的下一首加回来
-  try { await AsyncStorage.setItem('tp-play-gen', String(Date.now())); } catch {}
-
-  try {
-    const track = songToTrack(song, url);
-    await TrackPlayer.reset();
-    if (thisGeneration !== playGeneration) return;
-    await TrackPlayer.add(track);
-    if (thisGeneration !== playGeneration) {
-      await TrackPlayer.reset();
-      return;
-    }
-    await TrackPlayer.play();
-    console.log(`[TP] playSong 成功: "${song.name}" (gen=${thisGeneration})`);
-  } catch (e) {
-    console.warn(`[TP] playSong error (gen=${thisGeneration}):`, e);
+  const gen = await bumpPlayGen();
+  const stale = async () => thisGeneration !== playGeneration || (await readPlayGen()) !== gen;
+  if (await stale()) return false;
+  await TrackPlayer.reset();
+  if (await stale()) return false;
+  await TrackPlayer.add({ ...songToTrack(song, url), rnSource });
+  if (await stale()) return false;
+  if (position > 0) await TrackPlayer.seekTo(position);
+  if (await stale()) return false;
+  if (shouldPlay) await TrackPlayer.play();
+  else await TrackPlayer.pause();
+  if (verifySource) {
+    // 原生 play() 返回只说明已发出指令，媒体仍可能在异步加载。
+    const ready = await waitForSource();
+    if (!ready || String((await TrackPlayer.getActiveTrack())?.id) !== String(song.id)) return false;
   }
+  return !(await stale());
 }
 
 /**
@@ -470,7 +415,7 @@ export async function togglePlayback(): Promise<void> {
     const stateName = Object.entries(State).find(([, v]) => v === state.state)?.[0] || String(state.state);
     console.log(`[TP] togglePlayback, 当前状态: ${stateName}`);
 
-    if (state.state === State.None || state.state === State.Stopped || state.state === State.Ended) {
+    if (state.state === State.None || state.state === State.Stopped || state.state === State.Ended || state.state === State.Error) {
       console.log('[TP] togglePlayback: 无 track/已停止/已结束，调用 onReloadAndPlay');
       await onReloadAndPlayCallback?.();
       return;
@@ -521,7 +466,11 @@ export async function skipToPrevious(): Promise<void> {
 }
 
 export async function stopPlayback(): Promise<void> {
-  try { await TrackPlayer.reset(); } catch (e) { console.warn('[TP] stopPlayback error:', e); }
+  const generation = ++playGeneration;
+  try {
+    const gen = await bumpPlayGen();
+    if (generation === playGeneration && await readPlayGen() === gen) await TrackPlayer.reset();
+  } catch (e) { console.warn('[TP] stopPlayback error:', e); }
 }
 
 export async function getPlayerState(): Promise<string | undefined> {

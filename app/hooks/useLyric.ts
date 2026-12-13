@@ -10,64 +10,60 @@ export function useLyric() {
   const lyricStore = useLyricStore();
   const playerStore = usePlayerStore();
   const showTranslation = useSettingsStore((s) => s.showLyricTranslation);
+  const offsetMs = useSettingsStore(s => s.lyricOffsetMs);
+  const fontSize = useSettingsStore(s => s.lyricSize);
+  const currentTimeMs = playerStore.currentProgress * 1000 + offsetMs;
   const prevSongIdRef = useRef<number | string | null>(null);
 
   const loadLyric = useCallback(async (songId: number | string) => {
-    const numId = typeof songId === 'string' ? parseInt(songId, 10) : songId;
-    if (isNaN(numId)) return;
-
-    lyricStore.setIsLoading(true);
-    lyricStore.setLyric(null, null);
-
+    const numId = Number(songId);
+    const store = useLyricStore.getState();
+    store.setLyric(null, null);
+    if (!Number.isFinite(numId) || numId <= 0) {
+      store.setIsLoading(false);
+      return;
+    }
+    store.setIsLoading(true);
     try {
       const res = await getMusicLrc(numId);
-      const apiLyric = res?.data;
-      if (apiLyric) {
-        const parsed = parseLyric(apiLyric);
-        lyricStore.setLyric(parsed, numId);
-      } else {
-        lyricStore.setLyric(null, null);
+      if (prevSongIdRef.current === songId && res?.data) {
+        store.setLyric(parseLyric(res.data), numId);
       }
     } catch (e) {
       console.warn('Failed to load lyric:', e);
-      lyricStore.setLyric(null, null);
     } finally {
-      lyricStore.setIsLoading(false);
+      if (prevSongIdRef.current === songId) store.setIsLoading(false);
     }
-  }, [lyricStore]);
+  }, []);
 
+  const songId = playerStore.playMusic?.id ?? null;
   useEffect(() => {
-    const currentSong = playerStore.playMusic;
-    const currentSongId = currentSong?.id ?? null;
-
-    if (currentSongId !== null && currentSongId !== prevSongIdRef.current) {
-      prevSongIdRef.current = currentSongId;
-      loadLyric(currentSongId);
-    } else if (currentSongId === null) {
-      prevSongIdRef.current = null;
-      lyricStore.reset();
+    prevSongIdRef.current = songId;
+    if (songId != null) loadLyric(songId);
+    else {
+      useLyricStore.getState().setLyric(null, null);
+      useLyricStore.getState().setIsLoading(false);
     }
-  }, [playerStore.playMusic, loadLyric, lyricStore]);
+    return () => { prevSongIdRef.current = null; };
+  }, [songId, loadLyric]);
 
   useEffect(() => {
     const lyric = lyricStore.lyric;
     if (!lyric || lyric.lrcTimeArray.length === 0) return;
 
-    const currentTimeMs = playerStore.currentProgress * 1000;
     const newIndex = findCurrentLineIndex(lyric.lrcTimeArray, currentTimeMs);
 
     if (newIndex !== lyricStore.currentLineIndex) {
       lyricStore.setCurrentLineIndex(newIndex);
     }
-  }, [playerStore.currentProgress, lyricStore.lyric, lyricStore.currentLineIndex, lyricStore]);
+  }, [currentTimeMs, lyricStore.lyric, lyricStore.currentLineIndex, lyricStore]);
 
   return {
     lyric: lyricStore.lyric,
     currentLineIndex: lyricStore.currentLineIndex,
     isLoading: lyricStore.isLoading,
-    fontSize: lyricStore.fontSize,
+    fontSize, currentTimeMs, offsetMs,
     showTranslation,
-    setFontSize: lyricStore.setFontSize,
     loadLyric,
   };
 }

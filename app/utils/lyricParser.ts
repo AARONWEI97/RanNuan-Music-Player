@@ -1,7 +1,7 @@
 import type { ILyricText, IWordData, ApiLyric, MusicILyric } from '../types';
 
 const LRC_TIME_REGEX = /\[(\d{1,2}):(\d{1,2})([.:]\d{1,3})?\]/g;
-const YRC_WORD_REGEX = /<(\d+),(\d+)>/g;
+const YRC_WORD_REGEX = /<(\d+),(\d+)>|\((\d+),(\d+),\d+\)/g;
 
 function parseTimeToMs(min: string, sec: string, ms: string): number {
   const minutes = parseInt(min, 10);
@@ -35,6 +35,7 @@ function parseStandardLrc(lrcString: string): { time: number; text: string }[] {
 
     const text = trimmed.replace(LRC_TIME_REGEX, '').trim();
 
+    if (!text) continue;
     for (const time of times) {
       result.push({ time, text });
     }
@@ -48,58 +49,22 @@ function parseYrcLine(line: string): { time: number; text: string; words: IWordD
   const trimmed = line.trim();
   if (!trimmed) return null;
 
-  LRC_TIME_REGEX.lastIndex = 0;
-  const timeMatch = LRC_TIME_REGEX.exec(trimmed);
-  if (!timeMatch) return null;
-
-  const lineTime = parseTimeToMs(timeMatch[1], timeMatch[2], timeMatch[3] || '');
-  const contentPart = trimmed.slice(timeMatch.index + timeMatch[0].length);
-
+  // /lyric/new 的逐字行用毫秒时间戳，兼容旧的 LRC 行头和尖括号时间标记。
+  const yrc = /^\[(\d+),\d+\]/.exec(trimmed);
+  const old = yrc ? null : /^\[(\d{1,2}):(\d{1,2})([.:]\d{1,3})?\]/.exec(trimmed);
+  if (!yrc && !old) return null;
+  const time = yrc ? Number(yrc[1]) : parseTimeToMs(old![1], old![2], old![3] || '');
+  const content = trimmed.slice((yrc ?? old)![0].length);
+  const tokens = [...content.matchAll(YRC_WORD_REGEX)];
+  if (!tokens.length) return content.trim() ? { time, text: content.trim(), words: [] } : null;
   const words: IWordData[] = [];
-  let fullText = '';
-  let lastIndex = 0;
-
-  YRC_WORD_REGEX.lastIndex = 0;
-  let wordMatch: RegExpExecArray | null;
-
-  while ((wordMatch = YRC_WORD_REGEX.exec(contentPart)) !== null) {
-    const beforeText = contentPart.slice(lastIndex, wordMatch.index);
-    if (beforeText) {
-      fullText += beforeText;
-    }
-
-    const wordStartTime = parseInt(wordMatch[1], 10);
-    const wordDuration = parseInt(wordMatch[2], 10);
-
-    const afterPart = contentPart.slice(YRC_WORD_REGEX.lastIndex);
-    const nextWordMatch = afterPart.match(/<\d+,\d+>/);
-    let wordText: string;
-
-    if (nextWordMatch && nextWordMatch.index !== undefined) {
-      wordText = afterPart.slice(0, nextWordMatch.index);
-    } else {
-      wordText = afterPart;
-    }
-
-    if (wordText) {
-      words.push({
-        text: wordText,
-        startTime: wordStartTime,
-        duration: wordDuration,
-      });
-      fullText += wordText;
-    }
-
-    lastIndex = YRC_WORD_REGEX.lastIndex + (wordText ? wordText.length : 0);
+  for (const [i, token] of tokens.entries()) {
+    const prefix = i === 0 ? content.slice(0, token.index) : '';
+    const text = prefix + content.slice(token.index! + token[0].length, tokens[i + 1]?.index);
+    if (!text) continue;
+    words.push({ text, startTime: Number(token[1] ?? token[3]), duration: Number(token[2] ?? token[4]) });
   }
-
-  if (words.length === 0) {
-    const text = contentPart.replace(YRC_WORD_REGEX, '').trim();
-    if (!text) return null;
-    return { time: lineTime, text, words: [] };
-  }
-
-  return { time: lineTime, text: fullText, words };
+  return words.length ? { time, text: words.map(word => word.text).join(''), words } : null;
 }
 
 function parseYrcLrc(lrcString: string): { time: number; text: string; words: IWordData[] }[] {
@@ -149,81 +114,67 @@ function matchTranslation(
   return closestTime >= 0 ? (translationMap.get(closestTime) || '') : '';
 }
 
+type TimedLine = { time: number; text: string; words: IWordData[]; originalTime?: number; credit?: boolean };
+
+function credits(raw: string): TimedLine[] {
+  const result: TimedLine[] = [];
+  for (const line of raw.split('\n')) {
+    if (!line.trimStart().startsWith('{')) continue;
+    try {
+      const row = JSON.parse(line);
+      if (!Number.isFinite(row.t) || row.t < 0 || !Array.isArray(row.c)) continue;
+      const text = row.c.map((part: { tx?: string }) => typeof part?.tx === 'string' ? part.tx : '').join('').trim();
+      if (text) result.push({ time: row.t, text, words: [], credit: true });
+    } catch { /* 单条署名损坏不应影响歌词正文 */ }
+  }
+  return result;
+}
+
+const normalize = (text: string) => text.replace(/[\s，。！？、：:,.!?]/g, '').toLowerCase();
+
 export function parseLyric(apiLyric: ApiLyric): MusicILyric | null {
-  const lrcString = apiLyric?.lrc?.lyric;
-  const klyricString = apiLyric?.klyric?.lyric;
-  const tlyricString = apiLyric?.tlyric?.lyric;
-
-  if (!lrcString && !klyricString) return null;
-
-  const translationMap = tlyricString
-    ? parseTranslationLrc(tlyricString)
-    : new Map<number, string>();
-
-  if (klyricString) {
-    const yrcLines = parseYrcLrc(klyricString);
-    if (yrcLines.length > 0) {
-      const lrcTimeArray: number[] = [];
-      const lrcArray: ILyricText[] = [];
-
-      for (const line of yrcLines) {
-        lrcTimeArray.push(line.time);
-        lrcArray.push({
-          text: line.text,
-          trText: matchTranslation(line.time, translationMap),
-          words: line.words.length > 0 ? line.words : undefined,
-          hasWordByWord: line.words.length > 0,
-          startTime: line.time,
-          duration: 0,
-        });
-      }
-
-      for (let i = 0; i < lrcArray.length; i++) {
-        if (i < lrcArray.length - 1) {
-          lrcArray[i].duration = lrcTimeArray[i + 1] - lrcTimeArray[i];
-        }
-      }
-
-      return {
-        lrcTimeArray,
-        lrcArray,
-        hasWordByWord: true,
-      };
-    }
+  const raw = (value: unknown) => typeof value === 'string' ? value : '';
+  const lrc = raw(apiLyric?.lrc?.lyric);
+  const yrc = raw(apiLyric?.yrc?.lyric);
+  const krc = raw(apiLyric?.klyric?.lyric);
+  const timed = parseYrcLrc(yrc);
+  const primary: TimedLine[] = timed.length ? timed : parseYrcLrc(krc);
+  const lines = [...primary];
+  // 同一行的两种时间轴可能有偏差。逐行配对，每个逐字行只能匹配一次，保留重复副歌。
+  for (const line of parseStandardLrc(lrc)) {
+    const key = normalize(line.text);
+    const match = primary.filter(p => p.originalTime == null && Math.abs(p.time - line.time) <= 1800 &&
+      (normalize(p.text) === key || Math.abs(p.time - line.time) < 100))
+      .sort((a, b) => Math.abs(a.time - line.time) - Math.abs(b.time - line.time))[0];
+    if (match) match.originalTime = line.time;
+    else lines.push({ ...line, words: [] });
   }
-
-  if (lrcString) {
-    const standardLines = parseStandardLrc(lrcString);
-    if (standardLines.length === 0) return null;
-
-    const lrcTimeArray: number[] = [];
-    const lrcArray: ILyricText[] = [];
-
-    for (const line of standardLines) {
-      lrcTimeArray.push(line.time);
-      lrcArray.push({
-        text: line.text,
-        trText: matchTranslation(line.time, translationMap),
-        hasWordByWord: false,
-        startTime: line.time,
-        duration: 0,
-      });
-    }
-
-    for (let i = 0; i < lrcArray.length; i++) {
-      if (i < lrcArray.length - 1) {
-        lrcArray[i].duration = lrcTimeArray[i + 1] - lrcTimeArray[i];
-      }
-    }
-
-    return {
-      lrcTimeArray,
-      lrcArray,
-      hasWordByWord: false,
-    };
+  for (const credit of [...credits(yrc), ...credits(krc), ...credits(lrc)]) {
+    if (!lines.some(p => normalize(p.text) === normalize(credit.text))) lines.push(credit);
   }
-
-  return null;
+  lines.sort((a, b) => a.time - b.time || Number(!!b.credit) - Number(!!a.credit));
+  const translation = parseTranslationLrc(raw(apiLyric?.tlyric?.lyric));
+  const romanization = parseTranslationLrc(raw(apiLyric?.romalrc?.lyric));
+  const yTranslation = parseTranslationLrc(raw(apiLyric?.ytlrc?.lyric));
+  const yRomanization = parseTranslationLrc(raw(apiLyric?.yromalrc?.lyric));
+  const secondary = (line: TimedLine, timedMap: Map<number, string>, normalMap: Map<number, string>) => {
+    if (line.credit) return '';
+    const originalTime = line.originalTime ?? line.time;
+    return timedMap.get(line.time) || normalMap.get(originalTime) ||
+      matchTranslation(line.time, timedMap) || matchTranslation(originalTime, normalMap);
+  };
+  if (!lines.length) return null;
+  const lrcTimeArray = lines.map(line => line.time);
+  const lrcArray: ILyricText[] = lines.map((line, i) => ({
+    text: line.text,
+    trText: secondary(line, yTranslation, translation),
+    romanized: secondary(line, yRomanization, romanization),
+    words: line.words.length ? line.words : undefined,
+    hasWordByWord: line.words.length > 0,
+    startTime: line.time,
+    duration: i + 1 < lines.length ? lines[i + 1].time - line.time : 0,
+  }));
+  return { lrcTimeArray, lrcArray, hasWordByWord: lrcArray.some(line => line.hasWordByWord) };
 }
 
 export function findCurrentLineIndex(

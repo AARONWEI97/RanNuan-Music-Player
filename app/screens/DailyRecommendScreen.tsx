@@ -28,6 +28,7 @@ function mapSong(song: any): SongResult {
   return {
     id: song.id,
     name: song.name,
+    mv: song.mv || song.mvid,
     ar: song.ar || [],
     al: song.al || { name: '', id: 0, picUrl: '' },
     dt: song.dt || 0,
@@ -56,6 +57,7 @@ export default function DailyRecommendScreen({ navigation }: RootStackScreenProp
   const { reparseSong, reparseVisible, handleOpenReparse, handleCloseReparse, handleSelectSource } = useReparse();
 
   const { actionSong, showSheet, actionItems, handlePress: handleSongMore, handleClose: handleSheetClose } = useSongActionSheet({
+    onPlay: song => handleSongPress(song),
     onReparse: handleOpenReparse,
     extra: [{
       key: 'dislike',

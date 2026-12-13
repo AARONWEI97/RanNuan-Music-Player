@@ -1,13 +1,18 @@
+import { localPlaybackSong } from './localMetadata';
 import axios from 'axios';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 
 import type { SongResult } from '../types';
 import request, { TOKEN_KEY } from '../api/request';
-import { SourceConfigManager } from './SongSourceConfigManager';
+import { AVAILABLE_SOURCES, SourceConfigManager } from './SongSourceConfigManager';
 
 const URL_CACHE_PREFIX = 'music_url_cache_';
 const URL_CACHE_EXPIRY = 30 * 60 * 1000;
-const URL_CACHE_EXPIRY_MANUAL = 24 * 60 * 60 * 1000; // ★ 手动解析结果缓存 24 小时
+export interface AudioSource {
+  localSong?: SongResult;
+  url: string;
+  source: string;
+}
 
 /**
  * ★ 内存级失败缓存（与桌面端 CacheManager.failedCacheMap 对齐）
@@ -46,11 +51,15 @@ interface MusicSourceStrategy {
 class OfficialApiStrategy implements MusicSourceStrategy {
   name = 'official';
   priority = 0;
-  // ★ 当前服务端 unblock=true 不生效，暂时禁用，直接走 /song/url/match
-  // 每首歌省掉一次注定返回试听 URL 的 HTTP 请求
+  // 播放器单独请求主源，备用策略链跳过它。
   enabled = false;
 
   async parse(id: string | number, songData: SongResult, quality: string): Promise<string | null> {
+    const result = await this.lookup(id, quality);
+    return result?.source === 'netease' ? result.url : null;
+  }
+
+  async lookup(id: string | number, quality: string): Promise<AudioSource | null> {
     try {
       const token = await AsyncStorage.getItem(TOKEN_KEY);
       const cookieWithOs = token && !token.startsWith('uid:') ? `${token} os=pc;` : undefined;
@@ -58,24 +67,16 @@ class OfficialApiStrategy implements MusicSourceStrategy {
         params: {
           id,
           level: quality,
-          unblock: true,
+          encodeType: quality === 'lossless' ? 'aac' : 'flac',
           randomCNIP: true,
           ...(cookieWithOs ? { cookie: cookieWithOs } : {}),
         },
       });
       const url = res?.data?.data?.[0]?.url;
       const isTrial = !!res?.data?.data?.[0]?.freeTrialInfo;
-      if (url && !isTrial) {
-        console.log(`[MusicParser] Official API returned full URL for "${songData.name}"`);
-        return url;
-      }
-      if (isTrial) {
-        console.log(`[MusicParser] Official API returned trial URL for "${songData.name}", skipping`);
-      } else {
-        console.log(`[MusicParser] Official API returned no URL for "${songData.name}"`);
-      }
+      if (url) return { url, source: isTrial ? 'trial' : 'netease' };
     } catch (e) {
-      console.warn(`[MusicParser] Official API error:`, e);
+      console.warn('[MusicParser] 主音源请求失败', e instanceof Error ? e.message : '');
     }
     return null;
   }
@@ -129,7 +130,10 @@ class UnblockApiMatchStrategy implements MusicSourceStrategy {
   enabled = true;
 
   async parse(id: string | number, songData: SongResult, quality: string): Promise<string | null> {
-    // ★ 与服务器 unblock_test.html 支持的音源对齐
+    return (await this.match(id, songData))?.url ?? null;
+  }
+
+  async match(id: string | number, songData: SongResult): Promise<AudioSource | null> {
     // 服务器实际支持的 source: bodian, qq, migu, kugou, kuwo, pyncmd
     // bodian 实测有效，放第一位；不指定 source 的情况放最后作为兜底
     const sources = ['bodian', 'qq', 'migu', 'kugou', 'kuwo', 'pyncmd', undefined];
@@ -145,7 +149,7 @@ class UnblockApiMatchStrategy implements MusicSourceStrategy {
         const url = res?.data?.data?.url;
         if (url) {
           console.log(`[MusicParser] UnblockApiMatch (${source || 'auto'}) found URL for "${songData.name}"`);
-          return url;
+          return { url, source: res.data.data.source || source || 'unknown' };
         }
         if (source) {
           console.log(`[MusicParser] UnblockApiMatch (${source}): no URL for "${songData.name}"`);
@@ -417,11 +421,12 @@ class FallbackApiStrategy implements MusicSourceStrategy {
 }
 
 export class MusicParser {
+  private readonly official = new OfficialApiStrategy();
   strategies: MusicSourceStrategy[] = [];
 
   constructor() {
     this.strategies = [
-      new OfficialApiStrategy(),
+      this.official,
       new CustomApiStrategy(),
       new UnblockApiMatchStrategy(),
       new GDMusicStrategy(),
@@ -437,12 +442,14 @@ export class MusicParser {
     quality: string = 'exhigh',
     skipOfficial: boolean = false
   ): Promise<string | null> {
-    const cachedUrl = await this.getCachedUrl(id);
-    if (cachedUrl) {
-      console.log(`[MusicParser] Using cached URL for "${songData.name}"`);
-      return cachedUrl;
-    }
+    const cached = await this.cached(id, quality);
+    if (cached && !(skipOfficial && cached.source === 'netease')) return cached.url;
+    const result = await this.alternative(id, songData, quality, skipOfficial);
+    if (result) await this.cache(id, result, quality);
+    return result?.url ?? null;
+  }
 
+  private async alternative(id: string | number, songData: SongResult, quality: string, skipOfficial: boolean): Promise<AudioSource | null> {
     for (const strategy of this.strategies) {
       if (!strategy.enabled) continue;
       if (skipOfficial && strategy.name === 'official') continue;
@@ -453,12 +460,12 @@ export class MusicParser {
       }
 
       try {
-        const url = await strategy.parse(id, songData, quality);
-        if (url) {
-          // ★ OfficialApiStrategy 返回试听 URL 时也会返回 url（但不应该缓存为完整）
-          // 策略本身已经过滤了试听 URL（isTrial → return null），所以这里缓存的都是完整 URL
-          await this.cacheUrl(id, url, false);
-          return url;
+        if (strategy instanceof UnblockApiMatchStrategy) {
+          const result = await strategy.match(id, songData);
+          if (result) return result;
+        } else {
+          const url = await strategy.parse(id, songData, quality);
+          if (url) return { url, source: strategy.name };
         }
       } catch (e) {
         console.warn(`[MusicParser] Strategy "${strategy.name}" threw:`, e);
@@ -471,34 +478,63 @@ export class MusicParser {
     return null;
   }
 
-  async getCachedUrl(id: string | number, skipTrial: boolean = true): Promise<string | null> {
+  private async cached(id: string | number, quality: string): Promise<AudioSource | null> {
     try {
-      const cached = await AsyncStorage.getItem(`${URL_CACHE_PREFIX}${id}`);
-      if (!cached) return null;
-      const { url, timestamp, isTrial, expiry } = JSON.parse(cached);
-      const cacheExpiry = expiry || URL_CACHE_EXPIRY;
-      if (Date.now() - timestamp > cacheExpiry) {
-        await AsyncStorage.removeItem(`${URL_CACHE_PREFIX}${id}`);
-        return null;
-      }
-      // ★ 试听 URL 不应被缓存复用，跳过
-      if (isTrial && skipTrial) {
-        console.log(`[MusicParser] Cached URL is trial, skipping`);
-        return null;
-      }
-      return url;
+      const raw = await AsyncStorage.getItem(URL_CACHE_PREFIX + id);
+      if (!raw) return null;
+      const item = JSON.parse(raw);
+      if (!item.url || !item.source || item.quality !== quality || !(item.expiresAt > Date.now())) return null;
+      return { url: item.url, source: item.source };
     } catch {
       return null;
     }
   }
 
-  async cacheUrl(id: string | number, url: string, isTrial: boolean = false, expiry?: number): Promise<void> {
+  async cache(id: string | number, result: AudioSource, quality: string): Promise<void> {
+    if (result.source === 'local' || result.source === 'trial') return;
     try {
-      await AsyncStorage.setItem(
-        `${URL_CACHE_PREFIX}${id}`,
-        JSON.stringify({ url, timestamp: Date.now(), isTrial, expiry })
-      );
+      await AsyncStorage.setItem(URL_CACHE_PREFIX + id, JSON.stringify({
+        ...result, quality, expiresAt: Date.now() + URL_CACHE_EXPIRY,
+      }));
     } catch {}
+  }
+
+  // 手动试听候选源不修改缓存与偏好，调用方确认切换后再保存。
+  async select(song: SongResult, quality: string, source: string): Promise<AudioSource | null> {
+    if (!AVAILABLE_SOURCES.some((item) => item.key === source)) return null;
+    const name = source === 'netease' ? 'official' : source === 'gdmusic' ? 'gdmusic' : 'unblockMatch';
+    const strategy = this.strategies.find((s) => s.name === name);
+    if (!strategy) return null;
+    const url = strategy instanceof UnblockApiMatchStrategy
+      ? await strategy.parseWithSource(song.id, song, quality, source)
+      : await strategy.parse(song.id, song, quality);
+    return url ? { url, source } : null;
+  }
+
+  // 点击播放、原生队列预载和锁屏上一首使用同一优先级。
+  async resolvePlayback(song: SongResult, quality: string, alternatives: boolean,
+    localUri?: string | null, automatic = false): Promise<AudioSource | null> {
+    if (song.localUri) return { url: song.localUri, source: 'local', localSong: await localPlaybackSong(song) };
+    const config = automatic ? null : await SourceConfigManager.getConfig(song.id);
+    const preferred = config?.type === 'manual' ? config.sources[0] : undefined;
+    const cached = automatic ? null : await this.cached(song.id, quality);
+    if (preferred) {
+      if (cached?.source === preferred) return cached;
+      const result = await this.select(song, quality, preferred);
+      if (result) {
+        await this.cache(song.id, result, quality);
+        return result;
+      }
+    }
+    if (localUri) return { url: localUri, source: 'local' };
+    if (cached?.source === 'netease') return cached;
+    const official = preferred === 'netease' ? null : await this.official.lookup(song.id, quality);
+    let result = official;
+    if (alternatives && (!official || official.source === 'trial')) {
+      result = cached ?? await this.alternative(song.id, song, quality, true) ?? official;
+    }
+    if (result && result !== cached && !automatic) await this.cache(song.id, result, quality);
+    return result;
   }
 
   async clearCache(): Promise<void> {
@@ -536,59 +572,6 @@ export class MusicParser {
       await AsyncStorage.removeItem(`${URL_CACHE_PREFIX}${id}`);
       console.log(`[MusicParser] 已清除歌曲 id=${id} 的缓存 URL`);
     } catch {}
-  }
-
-  /** 用指定音源强制重新解析 */
-  async parseMusicWithSource(
-    id: string | number,
-    songData: SongResult,
-    quality: string,
-    forcedSource: string,
-  ): Promise<string | null> {
-    // 1. 清除缓存
-    await this.invalidateCache(id);
-    // 2. 清除失败标记
-    failedCacheMap.clear();
-    SourceConfigManager.clearTriedSources(id);
-
-    console.log(`[MusicParser] Forced reparse with source "${forcedSource}" for "${songData.name}"`);
-
-    // 3. 映射到策略
-    const unblockSources = ['bodian', 'qq', 'migu', 'kugou', 'kuwo', 'pyncmd'];
-    const strategyMap: Record<string, { strategy: MusicSourceStrategy; extraParam?: string }> = {
-      gdmusic: { strategy: this.strategies.find((s) => s.name === 'gdmusic')! },
-    };
-    // 所有 unblock 源用同一个策略
-    for (const src of unblockSources) {
-      strategyMap[src] = { strategy: this.strategies.find((s) => s.name === 'unblockMatch')!, extraParam: src };
-    }
-
-    const entry = strategyMap[forcedSource];
-    if (!entry || !entry.strategy) {
-      console.warn(`[MusicParser] Unknown forced source: ${forcedSource}, falling back to normal parse`);
-      return this.parseMusic(id, songData, quality, true);
-    }
-
-    try {
-      // 对 unblock 源，直接调用 parseWithSource
-      if (entry.extraParam) {
-        const url = await (entry.strategy as UnblockApiMatchStrategy).parseWithSource(id, songData, quality, entry.extraParam);
-        if (url) {
-          await this.cacheUrl(id, url, false, URL_CACHE_EXPIRY_MANUAL);
-          return url;
-        }
-      } else {
-        const url = await entry.strategy.parse(id, songData, quality);
-        if (url) {
-          await this.cacheUrl(id, url, false, URL_CACHE_EXPIRY_MANUAL);
-          return url;
-        }
-      }
-    } catch (e) {
-      console.warn(`[MusicParser] Forced source "${forcedSource}" failed:`, e);
-    }
-
-    return null;
   }
 
   setStrategyEnabled(name: string, enabled: boolean): void {

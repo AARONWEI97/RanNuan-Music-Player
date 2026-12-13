@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
-  ActivityIndicator, Modal, ScrollView, StyleSheet, Text, TouchableOpacity, View, Alert,
+  ActivityIndicator, Modal, ScrollView, StyleSheet, Text, TouchableOpacity, View,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { MaterialCommunityIcons } from '@expo/vector-icons';
@@ -8,14 +8,15 @@ import { MaterialCommunityIcons } from '@expo/vector-icons';
 import { useAppTheme } from '../../theme/ThemeContext';
 import { Spacing, BorderRadius } from '../../theme/spacing';
 import { Typography } from '../../theme/typography';
-import { AVAILABLE_SOURCES, SourceConfigManager } from '../../services/SongSourceConfigManager';
+import { usePlayerStore } from '../../store/playerStore';
+import { AVAILABLE_SOURCES, sourceLabel, SourceConfigManager } from '../../services/SongSourceConfigManager';
 import type { SongResult } from '../../types';
 
 interface Props {
   visible: boolean;
   song: SongResult | null;
   onClose: () => void;
-  onSelectSource: (source: string) => void;
+  onSelectSource: (source: string) => Promise<void>;
 }
 
 export default function SourcePickerModal({ visible, song, onClose, onSelectSource }: Props) {
@@ -26,35 +27,27 @@ export default function SourcePickerModal({ visible, song, onClose, onSelectSour
   const [currentSource, setCurrentSource] = useState<string | null>(null);
   const [loadingSource, setLoadingSource] = useState<string | null>(null);
 
+  const id = song?.id;
+  const active = usePlayerStore((s) => s.playMusic?.id === id ? s.activeSource : null);
   useEffect(() => {
-    if (visible && song) {
-      SourceConfigManager.getConfig(song.id).then((config) => {
-        setCurrentSource(config?.sources?.[0] || null);
+    let cancelled = false;
+    setCurrentSource(null);
+    if (visible && id != null) {
+      SourceConfigManager.getConfig(id).then((config) => {
+        if (!cancelled) setCurrentSource(config?.type === 'manual' ? config.sources[0] : null);
       });
-      setLoadingSource(null);
     }
-  }, [visible, song?.id]);
+    return () => { cancelled = true; };
+  }, [visible, id]);
 
   const handleSelect = async (sourceKey: string) => {
-    if (!song) return;
+    if (!song || loadingSource) return;
     setLoadingSource(sourceKey);
-
-    // 清除之前的手动配置和缓存
-    await SourceConfigManager.clearConfig(song.id);
-    // 设置新的音源配置
-    await SourceConfigManager.setConfig(song.id, [sourceKey], 'manual');
-
-    setCurrentSource(sourceKey);
-    onSelectSource(sourceKey);
-    setLoadingSource(null);
-  };
-
-  const handleClear = async () => {
-    if (!song) return;
-    await SourceConfigManager.clearConfig(song.id);
-    setCurrentSource(null);
-    Alert.alert('已清除', '将恢复使用全局默认音源');
-    onClose();
+    try {
+      await onSelectSource(sourceKey);
+    } finally {
+      setLoadingSource(null);
+    }
   };
 
   return (
@@ -72,19 +65,21 @@ export default function SourcePickerModal({ visible, song, onClose, onSelectSour
 
           {/* Header */}
           <View style={styles.headerRow}>
-            <Text style={[styles.title, { color: colors.text }]}>选择解析音源</Text>
+            <Text style={[styles.title, { color: colors.text }]}>播放音源</Text>
             <TouchableOpacity onPress={onClose}>
               <MaterialCommunityIcons name="close" size={22} color={colors.textSecondary} />
             </TouchableOpacity>
           </View>
           <Text style={[styles.subtitle, { color: colors.textSecondary }]}>
-            当前歌曲：{song?.name || '未知'}
+            {song?.name || '未知歌曲'}{active ? '  ·  当前使用 ' + sourceLabel(active) : ''}
           </Text>
 
-          {/* Source List */}
-          <ScrollView style={styles.list} showsVerticalScrollIndicator={false}>
-            {AVAILABLE_SOURCES.map((src) => {
-              const isActive = currentSource === src.key;
+          <Text style={[styles.subtitle, { color: colors.textSecondary }]}>
+            {song?.localUri ? '此歌曲来自设备音乐库' : '勾选项只对这首歌生效，下次播放时优先使用。'}
+          </Text>
+          {!song?.localUri && <ScrollView style={styles.list} showsVerticalScrollIndicator={false}>
+            {[{ key: 'auto', label: '自动选择', icon: 'auto-fix' as const, color: colors.primary }, ...AVAILABLE_SOURCES].map((src) => {
+              const isActive = (currentSource ?? 'auto') === src.key;
               const isLoading = loadingSource === src.key;
               return (
                 <TouchableOpacity
@@ -99,9 +94,10 @@ export default function SourcePickerModal({ visible, song, onClose, onSelectSour
                   disabled={!!loadingSource}
                 >
                   <View style={[styles.sourceIcon, { backgroundColor: src.color + '20' }]}>
-                    <MaterialCommunityIcons name={src.icon as any} size={20} color={src.color} />
+                    <MaterialCommunityIcons name={src.icon} size={20} color={src.color} />
                   </View>
                   <Text style={[styles.sourceLabel, { color: colors.text }]}>{src.label}</Text>
+                  {active === src.key && <Text style={{ color: colors.primary, marginRight: 8 }}>当前</Text>}
                   {isLoading ? (
                     <ActivityIndicator size="small" color={colors.primary} />
                   ) : isActive ? (
@@ -111,16 +107,7 @@ export default function SourcePickerModal({ visible, song, onClose, onSelectSour
               );
             })}
 
-            {/* Clear */}
-            {currentSource && (
-              <TouchableOpacity style={styles.clearBtn} onPress={handleClear}>
-                <MaterialCommunityIcons name="backup-restore" size={16} color={colors.error || '#ef4444'} />
-                <Text style={[styles.clearText, { color: colors.error || '#ef4444' }]}>
-                  恢复全局默认音源
-                </Text>
-              </TouchableOpacity>
-            )}
-          </ScrollView>
+          </ScrollView>}
         </View>
       </View>
     </Modal>
@@ -156,7 +143,5 @@ function createStyles(colors: any) {
       justifyContent: 'center', alignItems: 'center', marginRight: Spacing.md,
     },
     sourceLabel: { ...Typography.body2, fontWeight: '500', flex: 1 },
-    clearBtn: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', paddingVertical: Spacing.lg, gap: 6 },
-    clearText: { ...Typography.body2 },
   });
 }

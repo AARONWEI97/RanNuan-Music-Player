@@ -3,7 +3,6 @@ import {
   ActivityIndicator,
   Dimensions,
   FlatList,
-  Modal,
   Platform,
   ScrollView,
   StyleSheet,
@@ -30,11 +29,7 @@ import { STORAGE_KEYS } from '../constants/storage';
 import type { SongResult, RootStackScreenProps } from '../types';
 import SongList from '../components/music/SongList';
 import NetworkImage from '../components/common/NetworkImage';
-import SongActionSheet from '../components/music/SongActionSheet';
-import CommentList from '../components/comment/CommentList';
-import { useSongActionSheet } from '../hooks/useSongActionSheet';
-import { useReparse } from '../hooks/useReparse';
-import SourcePickerModal from '../components/player/SourcePickerModal';
+import { useTrackMenu } from '../components/music/useTrackMenu';
 
 const { width: SCREEN_WIDTH } = Dimensions.get('window');
 const CARD_WIDTH = (SCREEN_WIDTH - 48) / 3;
@@ -78,10 +73,10 @@ export default function SearchScreen() {
   const styles = useMemo(() => createStyles(colors), [colors]);
   const insets = useSafeAreaInsets();
   const navigation = useNavigation<RootStackScreenProps<'Search'>['navigation']>();
-  const { search, getHotSearch, searchResults, hotSearch, loading: songLoading, loadMoreSongs, loadingMore: songLoadingMore, hasMoreSong } = useSearch();
+  const { search, resetSearch, suggestions, getSearchSuggestions, getHotSearch, searchResults, hotSearch, loading: songLoading, loadMoreSongs, loadingMore: songLoadingMore, hasMoreSong } = useSearch();
   const { playSong } = usePlayer();
   const { playAll } = usePlaylist();
-  const searchStore = useSearchStore();
+  const storedKeyword = useSearchStore(s => s.searchValue);
 
   const [keyword, setKeyword] = useState('');
   const [isSearching, setIsSearching] = useState(false);
@@ -89,7 +84,11 @@ export default function SearchScreen() {
   const [artists, setArtists] = useState<ArtistResult[]>([]);
   const [albums, setAlbums] = useState<AlbumResult[]>([]);
   const [playlists, setPlaylists] = useState<PlaylistResult[]>([]);
-  const [tabLoading, setTabLoading] = useState(false);
+  const pending = useRef(new Map<number, symbol>());
+  const [busy, setBusy] = useState<Record<number, 'initial' | 'more'>>({});
+  const [typing, setTyping] = useState(false);
+  const tabLoading = busy[activeTab] === 'initial';
+  const gridLoadingMore = busy[activeTab] === 'more';
   const [searchHistory, setSearchHistory] = useState<string[]>([]);
 
   // Pagination offsets for grid tabs (artist/album/playlist)
@@ -99,35 +98,9 @@ export default function SearchScreen() {
   const [hasMoreArtist, setHasMoreArtist] = useState(true);
   const [hasMoreAlbum, setHasMoreAlbum] = useState(true);
   const [hasMorePlaylist, setHasMorePlaylist] = useState(true);
-  const [gridLoadingMore, setGridLoadingMore] = useState(false);
 
   const inputRef = useRef<TextInput>(null);
   const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-  useEffect(() => {
-    getHotSearch();
-    loadSearchHistory();
-  }, []);
-
-  // Auto-search from deep link (e.g. 歌单广场 / 新碟上架)
-  useEffect(() => {
-    const stored = searchStore.searchValue;
-    if (stored && stored.trim()) {
-      setKeyword(stored);
-      setIsSearching(true);
-      if (inputRef.current) {
-        inputRef.current.setNativeProps({ text: stored });
-      }
-      resetAllOffsets();
-      search(stored, SEARCH_TYPE_SONG);
-      performSearch(stored, SEARCH_TYPE_ARTIST);
-      performSearch(stored, SEARCH_TYPE_ALBUM);
-      performSearch(stored, SEARCH_TYPE_PLAYLIST);
-      addToHistory(stored.trim());
-      // Clear after consuming
-      searchStore.setSearchValue('');
-    }
-  }, [searchStore.searchValue]);
 
   const loadSearchHistory = useCallback(async () => {
     try {
@@ -163,12 +136,10 @@ export default function SearchScreen() {
   }, [saveSearchHistory]);
 
   const performSearch = useCallback(async (kw: string, type: number, append = false) => {
-    if (!kw.trim()) return;
-    if (!append) {
-      setTabLoading(true);
-    } else {
-      setGridLoadingMore(true);
-    }
+    if (!kw.trim() || pending.current.has(type)) return;
+    const token = Symbol();
+    pending.current.set(type, token);
+    setBusy(prev => ({ ...prev, [type]: append ? 'more' : 'initial' }));
 
     const currentOffset = (() => {
       if (type === SEARCH_TYPE_ARTIST) return artistOffset;
@@ -184,6 +155,7 @@ export default function SearchScreen() {
         limit: SEARCH_PAGE_SIZE,
         offset: append ? currentOffset + SEARCH_PAGE_SIZE : 0,
       });
+      if (pending.current.get(type) !== token) return;
       const result = res?.data?.result;
 
       if (type === SEARCH_TYPE_ARTIST) {
@@ -257,14 +229,21 @@ export default function SearchScreen() {
         }
       }
     } catch {
+      if (pending.current.get(type) !== token) return;
       if (!append) {
         if (type === SEARCH_TYPE_ARTIST) { setArtists([]); setHasMoreArtist(false); }
         if (type === SEARCH_TYPE_ALBUM) { setAlbums([]); setHasMoreAlbum(false); }
         if (type === SEARCH_TYPE_PLAYLIST) { setPlaylists([]); setHasMorePlaylist(false); }
       }
     } finally {
-      setTabLoading(false);
-      setGridLoadingMore(false);
+      if (pending.current.get(type) === token) {
+        pending.current.delete(type);
+        setBusy(prev => {
+          const next = { ...prev };
+          delete next[type];
+          return next;
+        });
+      }
     }
   }, [artistOffset, albumOffset, playlistOffset]);
 
@@ -280,66 +259,67 @@ export default function SearchScreen() {
     await performSearch(keyword, type, true);
   }, [keyword, gridLoadingMore, tabLoading, hasMoreArtist, hasMoreAlbum, hasMorePlaylist, performSearch]);
 
-  const resetAllOffsets = useCallback(() => {
+  const startQuery = useCallback((text: string, delayed = false) => {
+    if (debounceRef.current) clearTimeout(debounceRef.current);
+    const kw = text.trim();
+    pending.current.clear();
+    setBusy({});
+    resetSearch();
+    setArtists([]);
+    setAlbums([]);
+    setPlaylists([]);
     setArtistOffset(0);
     setAlbumOffset(0);
     setPlaylistOffset(0);
-    setHasMoreArtist(true);
-    setHasMoreAlbum(true);
-    setHasMorePlaylist(true);
-  }, []);
-
-  const handleInputChange = useCallback((text: string) => {
+    setHasMoreArtist(false);
+    setHasMoreAlbum(false);
+    setHasMorePlaylist(false);
     setKeyword(text);
-    setIsSearching(text.trim().length > 0);
+    setIsSearching(!!kw);
+    setTyping(delayed && !!kw);
+    if (!kw) return;
+    const run = () => {
+      setTyping(false);
+      search(kw, SEARCH_TYPE_SONG);
+      performSearch(kw, SEARCH_TYPE_ARTIST);
+      performSearch(kw, SEARCH_TYPE_ALBUM);
+      performSearch(kw, SEARCH_TYPE_PLAYLIST);
+      if (delayed) getSearchSuggestions(kw);
+      addToHistory(kw);
+    };
+    if (delayed) debounceRef.current = setTimeout(run, DEBOUNCE_MS);
+    else run();
+  }, [resetSearch, search, performSearch, getSearchSuggestions, addToHistory]);
 
-    if (debounceRef.current) {
-      clearTimeout(debounceRef.current);
+  const handleKeywordPress = useCallback((kw: string) => startQuery(kw), [startQuery]);
+  useEffect(() => {
+    getHotSearch();
+    loadSearchHistory();
+    return () => { if (debounceRef.current) clearTimeout(debounceRef.current); };
+  }, [getHotSearch, loadSearchHistory]);
+
+  useEffect(() => {
+    if (storedKeyword?.trim()) {
+      useSearchStore.getState().setSearchValue('');
+      handleKeywordPress(storedKeyword);
     }
+  }, [storedKeyword, handleKeywordPress]);
 
-    if (text.trim()) {
-      debounceRef.current = setTimeout(() => {
-        resetAllOffsets();
-        search(text, SEARCH_TYPE_SONG);
-        performSearch(text, SEARCH_TYPE_ARTIST);
-        performSearch(text, SEARCH_TYPE_ALBUM);
-        performSearch(text, SEARCH_TYPE_PLAYLIST);
-        addToHistory(text.trim());
-      }, DEBOUNCE_MS);
-    }
-  }, [search, performSearch, addToHistory, resetAllOffsets]);
-
-  const handleKeywordPress = useCallback((kw: string) => {
-    setKeyword(kw);
-    setIsSearching(true);
-    if (Platform.OS !== 'web' && inputRef.current) {
-      inputRef.current.setNativeProps({ text: kw });
-    }
-    resetAllOffsets();
-    search(kw, SEARCH_TYPE_SONG);
-    performSearch(kw, SEARCH_TYPE_ARTIST);
-    performSearch(kw, SEARCH_TYPE_ALBUM);
-    performSearch(kw, SEARCH_TYPE_PLAYLIST);
-    addToHistory(kw.trim());
-  }, [search, performSearch, addToHistory, resetAllOffsets]);
-
-  const handleClearInput = useCallback(() => {
-    setKeyword('');
-    setIsSearching(false);
+  const handleClearInput = () => {
+    startQuery('');
     inputRef.current?.focus();
-  }, []);
+  };
 
   const handleSongPress = useCallback((song: SongResult, index: number) => {
     playAll(searchResults, index);
     playSong(song);
   }, [searchResults, playAll, playSong]);
 
-  const { reparseSong, reparseVisible, handleOpenReparse, handleCloseReparse, handleSelectSource } = useReparse();
-  const { actionSong, showSheet, actionItems, handlePress: handleSongMore, handleClose, commentSongId, showComments, setShowComments } = useSongActionSheet({ onReparse: handleOpenReparse });
+  const { open: handleSongMore, overlays } = useTrackMenu({ onPlay: handleSongPress });
 
   const handleTabPress = useCallback((type: number) => {
     setActiveTab(type);
-    if (keyword.trim() && type !== SEARCH_TYPE_SONG) {
+    if (!typing && keyword.trim() && type !== SEARCH_TYPE_SONG) {
       const hasData = (() => {
         if (type === SEARCH_TYPE_ARTIST) return artists.length > 0;
         if (type === SEARCH_TYPE_ALBUM) return albums.length > 0;
@@ -350,7 +330,7 @@ export default function SearchScreen() {
         performSearch(keyword, type);
       }
     }
-  }, [keyword, performSearch, artists.length, albums.length, playlists.length]);
+  }, [typing, keyword, performSearch, artists.length, albums.length, playlists.length]);
 
   const renderSearchBar = () => (
     <View style={[styles.searchBar, { marginTop: insets.top }]}>
@@ -362,7 +342,8 @@ export default function SearchScreen() {
           placeholder="搜索音乐、歌手、歌词"
           placeholderTextColor={colors.textSecondary}
           value={keyword}
-          onChangeText={handleInputChange}
+          onChangeText={text => startQuery(text, true)}
+          onSubmitEditing={() => handleKeywordPress(keyword)}
           autoFocus={false}
           returnKeyType="search"
         />
@@ -373,7 +354,7 @@ export default function SearchScreen() {
         )}
       </View>
       {isSearching && (
-        <TouchableOpacity onPress={() => { setKeyword(''); setIsSearching(false); }} style={styles.cancelButton}>
+        <TouchableOpacity onPress={() => startQuery('')} style={styles.cancelButton}>
           <Text style={[styles.cancelText, { color: colors.primary }]}>取消</Text>
         </TouchableOpacity>
       )}
@@ -492,18 +473,18 @@ export default function SearchScreen() {
       <ActivityIndicator size="small" color={colors.primary} />
       <Text style={[styles.loadMoreText, { color: colors.textSecondary }]}>加载更多...</Text>
     </View>
-  ), [colors]);
+  ), [colors, styles]);
 
   const noMoreFooterEl = useMemo(() => (
     <View style={styles.loadMoreContainer}>
       <Text style={[styles.loadMoreText, { color: colors.textTertiary }]}>— 已加载全部 —</Text>
     </View>
-  ), [colors]);
+  ), [colors, styles]);
 
   const renderSearchResults = () => {
     const isLoading = activeTab === SEARCH_TYPE_SONG ? songLoading : tabLoading;
 
-    if (isLoading) {
+    if (typing || isLoading) {
       return (
         <View style={styles.loadingContainer}>
           <ActivityIndicator size="large" color={colors.primary} />
@@ -617,6 +598,13 @@ export default function SearchScreen() {
 
       {isSearching ? (
         <View style={styles.resultsContainer}>
+          {!!suggestions.length && <ScrollView horizontal showsHorizontalScrollIndicator={false}
+            keyboardShouldPersistTaps="handled" style={{ flexGrow: 0 }} contentContainerStyle={{ paddingHorizontal: Spacing.md }}>
+            {suggestions.map((item, index) => <TouchableOpacity key={index}
+              style={{ justifyContent: 'center', minHeight: 44, paddingHorizontal: 10 }} onPress={() => handleKeywordPress(item)}>
+              <Text numberOfLines={1} style={{ color: colors.primary }}>{item}</Text>
+            </TouchableOpacity>)}
+          </ScrollView>}
           {renderTabBar()}
           <View style={styles.resultsContent}>
             {renderSearchResults()}
@@ -632,20 +620,7 @@ export default function SearchScreen() {
           {renderHistory()}
         </ScrollView>
       )}
-      <SongActionSheet visible={showSheet} song={actionSong} actions={actionItems} onClose={handleClose} />
-      <SourcePickerModal song={reparseSong} visible={reparseVisible} onClose={handleCloseReparse} onSelectSource={handleSelectSource} />
-      <Modal visible={showComments} animationType="slide" onRequestClose={() => setShowComments(false)}>
-        <View style={[styles.commentModal, { backgroundColor: colors.background, paddingTop: insets.top }]}>
-          <View style={styles.commentHeader}>
-            <TouchableOpacity onPress={() => setShowComments(false)}>
-              <MaterialCommunityIcons name="chevron-left" size={26} color={colors.text} />
-            </TouchableOpacity>
-            <Text style={[styles.commentTitle, { color: colors.text }]}>歌曲评论</Text>
-            <View style={{ width: 40 }} />
-          </View>
-          <CommentList songId={Number(commentSongId)} type="music" />
-        </View>
-      </Modal>
+      {overlays}
     </View>
   );
 }
@@ -859,8 +834,5 @@ function createStyles(colors: ReturnType<typeof useAppTheme>['colors']) {
     ...Typography.overline,
     marginTop: 2,
   },
-  commentModal: { flex: 1 },
-  commentHeader: { flexDirection: 'row', alignItems: 'center', paddingHorizontal: Spacing.md, paddingBottom: Spacing.sm },
-  commentTitle: { flex: 1, fontSize: 18, fontWeight: '700', textAlign: 'center' },
   });
 }

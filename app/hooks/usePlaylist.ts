@@ -1,5 +1,6 @@
 import { useCallback } from 'react';
 
+import { removeQueuedSong } from './usePlayer';
 import { usePlaylistStore } from '../store/playlistStore';
 import { usePlayerStore } from '../store/playerStore';
 import type { SongResult } from '../types';
@@ -31,7 +32,7 @@ export function usePlaylist() {
   const removeFromPlaylist = useCallback((index: number) => {
     const song = playlistStore.playList[index];
     if (song) {
-      playlistStore.removeFromPlayList(song.id);
+      removeQueuedSong(song.id);
     }
   }, [playlistStore]);
 

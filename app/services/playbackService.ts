@@ -1,13 +1,11 @@
 import TrackPlayer, { Event, State } from 'react-native-track-player';
 
-import { ensureNativeQueue, playRemotePrevious } from './queueKeeper';
+import { ensureNativeQueue, playRemoteStep } from './queueKeeper';
 
 /**
  * TrackPlayer 后台播放服务
  *
- * 锁屏后主界面 JS 会冻结。这里继续把「下下首」补进原生队列，
- * 歌曲已经结束但队列刚补上时，负责 skip 续播。
- * 「上一首」和主界面共用 playRemotePrevious，跨上下文只切一次。
+ * 统一接收系统媒体按键。界面未运行时也能根据歌单快照切歌和补队。
  */
 
 // ★ 使用 global 标志防止热更新后重复注册
@@ -15,8 +13,7 @@ const _g = global as any;
 if (!_g.__PB_LISTENERS_REGISTERED) _g.__PB_LISTENERS_REGISTERED = false;
 
 export const PlaybackService = async function (): Promise<void> {
-  // 这个函数只在 headless 上下文里被原生调用。主 bundle import 它不会走到这里。
-  (global as any).__PB_HEADLESS = true;
+  // Android 可能与界面共享 JS 运行时。服务启动不代表界面已卸载。
   console.log('[PB] PlaybackService 初始化');
 
   if (_g.__PB_LISTENERS_REGISTERED) {
@@ -24,6 +21,12 @@ export const PlaybackService = async function (): Promise<void> {
     return new Promise<void>(() => {});
   }
   _g.__PB_LISTENERS_REGISTERED = true;
+
+  let batch = 0;
+  let delta = 0;
+  let anchor: string | undefined;
+  let lastAt = 0;
+  const cancel = () => { batch++; delta = 0; };
 
   // ========== RemotePlay ==========
   TrackPlayer.addEventListener(Event.RemotePlay, async () => {
@@ -37,6 +40,7 @@ export const PlaybackService = async function (): Promise<void> {
 
   // ========== RemotePause ==========
   TrackPlayer.addEventListener(Event.RemotePause, async () => {
+    cancel();
     console.log('[PB] RemotePause');
     try {
       await TrackPlayer.pause();
@@ -45,24 +49,39 @@ export const PlaybackService = async function (): Promise<void> {
     }
   });
 
-  // ========== RemoteNext ==========
-  // ★ 已迁移到 trackPlayerService.ts，由 setOnManualNext 回调处理 fallback
-  // 此处不再重复注册，避免两个 handler 同时 skipToNext 造成竞态
-
-  // ========== RemotePrevious ==========
-  // 与主界面监听器都会收到事件。playRemotePrevious 内部去重，避免亮屏连跳两首。
-  TrackPlayer.addEventListener(Event.RemotePrevious, () => {
-    console.log('[PB] RemotePrevious');
-    playRemotePrevious().catch((e) => console.error('[PB] RemotePrevious 失败:', e));
-  });
+  // Android 原生队列未命中才回传；其他平台和旧包也在此合并短时间内的连续按键。
+  const step = async (direction: 1 | -1, event: unknown) => {
+    const data = event as { steps?: number; sentAt?: number; anchor?: string } | undefined;
+    const sentAt = data?.sentAt ?? Date.now();
+    if (Date.now() - sentAt > 5000) return;
+    if (anchor !== data?.anchor || sentAt - lastAt > 1500) delta = 0;
+    lastAt = sentAt;
+    anchor = data?.anchor;
+    delta += data?.steps ?? direction;
+    const token = ++batch;
+    const valid = () => token === batch && Date.now() - sentAt < 10000;
+    await new Promise(resolve => setTimeout(resolve, data?.steps ? 40 : 150));
+    if (!valid()) return;
+    try {
+      if (delta) await playRemoteStep(delta, valid, anchor);
+    } catch (error) {
+      console.error('[PB] 系统切歌失败', error);
+    } finally {
+      if (token === batch) delta = 0;
+    }
+  };
+  TrackPlayer.addEventListener(Event.RemoteNext, (e?: unknown) => step(1, e));
+  TrackPlayer.addEventListener(Event.RemotePrevious, (e?: unknown) => step(-1, e));
 
   // ========== RemoteSeek ==========
   TrackPlayer.addEventListener(Event.RemoteSeek, ({ position }) => {
+    cancel();
     TrackPlayer.seekTo(position);
   });
 
   // ========== RemoteStop ==========
   TrackPlayer.addEventListener(Event.RemoteStop, () => {
+    cancel();
     TrackPlayer.reset();
   });
 
@@ -90,6 +109,7 @@ export const PlaybackService = async function (): Promise<void> {
   });
 
   TrackPlayer.addEventListener(Event.PlaybackActiveTrackChanged, () => {
+    cancel();
     ensureNativeQueue('pb-active').catch(() => {});
   });
 

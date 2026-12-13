@@ -2,7 +2,6 @@ import React, { useCallback, useEffect, useMemo, useState, useRef } from 'react'
 import {
   ActivityIndicator,
   Dimensions,
-  Modal,
   ScrollView,
   StyleSheet,
   Text,
@@ -15,11 +14,7 @@ import { LinearGradient } from 'expo-linear-gradient';
 
 import SongItem from '../components/music/SongItem';
 import NetworkImage from '../components/common/NetworkImage';
-import SongActionSheet from '../components/music/SongActionSheet';
-import CommentList from '../components/comment/CommentList';
-import { useSongActionSheet } from '../hooks/useSongActionSheet';
-import { useReparse } from '../hooks/useReparse';
-import SourcePickerModal from '../components/player/SourcePickerModal';
+import { useTrackMenu } from '../components/music/useTrackMenu';
 import { usePlayer } from '../hooks/usePlayer';
 import { usePlaylist } from '../hooks/usePlaylist';
 import { useAppTheme } from '../theme/ThemeContext';
@@ -247,13 +242,17 @@ export default function ArtistDetailScreen({ route, navigation }: RootStackScree
     scrollViewRef.current?.scrollTo({ y: 0, animated: true });
   }, [showFullDesc, activeTab]);
 
-  // Load tab data when tab changes
+  // 空结果和请求失败时只在重新进入该标签后重试。
+  const lastTab = useRef('');
   useEffect(() => {
+    const key = id + '/' + activeTab;
+    if (lastTab.current === key) return;
+    lastTab.current = key;
     if (activeTab === 'all' && allSongs.length === 0) loadAllSongs(true);
     else if (activeTab === 'album') loadAlbums();
     else if (activeTab === 'mv') loadMv();
     else if (activeTab === 'video' && videoList.length === 0) loadVideo(true);
-  }, [activeTab]);
+  }, [id, activeTab, allSongs.length, videoList.length, loadAllSongs, loadAlbums, loadMv, loadVideo]);
 
   // ─── Follow ───
   const handleFollow = useCallback(async () => {
@@ -274,8 +273,10 @@ export default function ArtistDetailScreen({ route, navigation }: RootStackScree
 
   // ─── Song helpers ───
   const handlePlayAll = useCallback((songList: SongResult[]) => {
-    if (songList.length > 0) playAll(songList, 0);
-  }, [playAll]);
+    if (!songList.length) return;
+    playAll(songList, 0);
+    playSong(songList[0]);
+  }, [playAll, playSong]);
 
   const handleSongPress = useCallback((song: SongResult, index: number) => {
     const currentList = activeTab === 'hot' ? hotSongs : allSongs;
@@ -283,8 +284,7 @@ export default function ArtistDetailScreen({ route, navigation }: RootStackScree
     playSong(song);
   }, [activeTab, hotSongs, allSongs, playAll, playSong]);
 
-  const { reparseSong, reparseVisible, handleOpenReparse, handleCloseReparse, handleSelectSource } = useReparse();
-  const { actionSong, showSheet, actionItems, handlePress: handleSongMore, handleClose, commentSongId, showComments, setShowComments } = useSongActionSheet({ onReparse: handleOpenReparse });
+  const { open: handleSongMore, overlays } = useTrackMenu({ onPlay: handleSongPress });
 
   const coverUrl = artist?.cover || artist?.avatar;
 
@@ -476,6 +476,9 @@ export default function ArtistDetailScreen({ route, navigation }: RootStackScree
                     {item.ar?.map((a: any) => a.name).join(' / ') || '未知歌手'}
                   </Text>
                 </View>
+                <TouchableOpacity accessibilityLabel="更多操作" hitSlop={10} onPress={() => handleSongMore(item, index)}>
+                  <MaterialCommunityIcons name="dots-horizontal" size={23} color={colors.textSecondary} />
+                </TouchableOpacity>
               </TouchableOpacity>
             ))}
             {allSongsLoading ? <ActivityIndicator style={{ padding: 20 }} color={colors.primary} /> : null}
@@ -569,20 +572,7 @@ export default function ArtistDetailScreen({ route, navigation }: RootStackScree
       </View>
       </ScrollView>
 
-      <SongActionSheet visible={showSheet} song={actionSong} actions={actionItems} onClose={handleClose} />
-      <SourcePickerModal song={reparseSong} visible={reparseVisible} onClose={handleCloseReparse} onSelectSource={handleSelectSource} />
-      <Modal visible={showComments} animationType="slide" onRequestClose={() => setShowComments(false)}>
-        <View style={[styles.commentModal, { backgroundColor: colors.background, paddingTop: insets.top }]}>
-          <View style={styles.commentHeader}>
-            <TouchableOpacity onPress={() => setShowComments(false)}>
-              <MaterialCommunityIcons name="chevron-left" size={26} color={colors.text} />
-            </TouchableOpacity>
-            <Text style={[styles.commentTitle, { color: colors.text }]}>歌曲评论</Text>
-            <View style={{ width: 40 }} />
-          </View>
-          <CommentList songId={Number(commentSongId)} type="music" />
-        </View>
-      </Modal>
+      {overlays}
     </View>
   );
 }
@@ -602,6 +592,7 @@ function mapSong(song: any): SongResult {
   return {
     id: song.id,
     name: song.name,
+    mv: song.mv || song.mvid,
     ar: song.ar || [],
     al: song.al || { name: '', id: 0, picUrl: '' },
     dt: song.dt || 0,
@@ -705,8 +696,5 @@ function createStyles(colors: ReturnType<typeof useAppTheme>['colors']) {
     mvArtist: { ...Typography.overline, paddingHorizontal: Spacing.sm, paddingBottom: Spacing.sm },
 
     // Comment modal
-    commentModal: { flex: 1 },
-    commentHeader: { flexDirection: 'row', alignItems: 'center', paddingHorizontal: Spacing.md, paddingBottom: Spacing.sm },
-    commentTitle: { flex: 1, fontSize: 18, fontWeight: '700', textAlign: 'center' },
   });
 }
